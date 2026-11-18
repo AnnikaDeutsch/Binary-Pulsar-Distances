@@ -14,13 +14,18 @@ pulsars.
 The end goal is to use confirmed companions to improve distance estimates for the pulsars, since Gaia parallaxes
 are often better constrained than pulsar-timing or dispersion-measure-based distances. **Project status:**
 the full pipeline is implemented: position-based cross-matching against Gaia DR3, confirming candidates by
-proper-motion agreement (`confirm_proper_motion`), and comparing Gaia-based distances
-(`add_gaia_distance`) against DM-based distances (`add_dm_distance`, via the `pygedm` YMW16 model). A first
-full run against the ATNF catalogue has been completed and plotted (`galactic_projections.ipynb`); broadening
-that run and digging further into the results is ongoing. The longer-term goal is to generalize the
-pipeline to cross-match other pulsar catalogues (e.g. the MeerKAT Thousand Pulsar Array) against other optical
-surveys (e.g. PanSTARRS, OGLE), not just ATNF against Gaia. See `CLAUDE.md` for the full current status and
-roadmap.
+proper-motion agreement (`confirm_proper_motion`, which also flags whether the pulsar's catalogued proper
+motion is an independent radio measurement or was taken from optical data of the companion;
+`apply_pm_overrides` substitutes hand-compiled radio proper motions, and `add_orbital_pm_term` optionally
+allows for the companion's orbital motion biasing its Gaia proper motion in wide binaries), and comparing Gaia-based distances
+(`add_gaia_distance`) against DM-based distances (`add_dm_distance`, via the `pygedm` YMW16 model) and
+transverse velocities (`add_transverse_velocity`). A first full run against the ATNF catalogue has been
+completed and plotted (`galactic_projections.ipynb`), styled after and directly compared against
+[Jennings et al. (2018)](https://ui.adsabs.harvard.edu/abs/2018ApJ...864...26J/abstract)'s Gaia DR2 companion
+search (`DR2-jennings.pdf`, included in this repo); broadening that comparison and digging further into the
+results is ongoing. The longer-term goal is to generalize the pipeline to cross-match other pulsar catalogues
+(e.g. the MeerKAT Thousand Pulsar Array) against other optical surveys (e.g. PanSTARRS, OGLE), not just ATNF
+against Gaia. See `CLAUDE.md` for the full current status and roadmap.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 

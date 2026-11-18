@@ -1,0 +1,12 @@
+jname,pmra_masyr,pmra_err_masyr,pmdec_masyr,pmdec_err_masyr,ref,notes
+J0337+1715,,,,,,ATNF PM is jkc+18 (Gaia DR2); needs a timing PM
+J1048+2339,,,,,,ATNF PM is qyb+15 (APOP optical); needs a timing PM
+J1227-4853,,,,,,ATNF PM is jkc+18 (Gaia DR2); needs a timing PM
+J1417-4402,,,,,,ATNF PM is jkc+18 (Gaia DR2); needs a timing PM
+J1431-4715,,,,,,ATNF PM is jkc+18 (Gaia DR2) with PMDEC sign flipped; needs a timing PM
+J1653-0158,,,,,,ATNF PM is gaia18 (Gaia DR2); needs a timing PM
+J1723-2837,,,,,,ATNF PM is jkc+18 (Gaia DR2); needs a timing PM
+J2032+4127,,,,,,ATNF PM is jkc+18 (Gaia DR2); needs a timing PM
+J2129-0429,,,,,,ATNF PM is jkc+18 (Gaia DR2); needs a timing PM
+J2339-0533,,,,,,ATNF PM is jkc+18 (Gaia DR2); needs a timing PM
+J1012+5307,,,,,,ATNF gives no PM reference; find the source

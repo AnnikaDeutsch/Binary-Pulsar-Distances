@@ -1,3 +1,4 @@
+adjustText
 astropy
 astroquery
 matplotlib

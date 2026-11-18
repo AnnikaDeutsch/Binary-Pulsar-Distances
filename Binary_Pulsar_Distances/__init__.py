@@ -2,9 +2,15 @@
 
 from .atnf import read_atnf_long_with_errors
 from .eliminating import (
+    GAIA_DR3_BASELINE_YR,
+    OPTICAL_PM_REFERENCES,
     add_dm_distance,
     add_gaia_distance,
+    add_orbital_pm_term,
+    add_transverse_velocity,
+    apply_pm_overrides,
     confirm_proper_motion,
+    fetch_atnf_binary_params,
     filter_binary,
     filter_has_proper_motion,
     filter_in_globular,
@@ -17,9 +23,15 @@ from .eliminating import (
 )
 
 __all__ = [
+    "GAIA_DR3_BASELINE_YR",
+    "OPTICAL_PM_REFERENCES",
     "add_dm_distance",
     "add_gaia_distance",
+    "add_orbital_pm_term",
+    "add_transverse_velocity",
+    "apply_pm_overrides",
     "confirm_proper_motion",
+    "fetch_atnf_binary_params",
     "filter_binary",
     "filter_has_proper_motion",
     "filter_in_globular",

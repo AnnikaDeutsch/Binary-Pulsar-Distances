@@ -16,8 +16,10 @@ _FIELD_INDEX = {
     "decj_err": 7,
     "pmra": 9,
     "pmra_err": 10,
+    "pmra_ref": 11,
     "pmdec": 12,
     "pmdec_err": 13,
+    "pmdec_ref": 14,
     "posepoch": 15,
     "dm": 17,
     "dm_err": 18,
@@ -36,7 +38,14 @@ def read_atnf_long_with_errors(path):
 
     Each pulsar becomes one row with columns: jname, raj_deg, raj_err_arcsec,
     decj_deg, decj_err_arcsec, pmra_masyr, pmra_err_masyr, pmdec_masyr,
-    pmdec_err_masyr, posepoch_mjd, dm, dm_err, binary_type, gl_deg, gb_deg.
+    pmdec_err_masyr, pmra_ref, pmdec_ref, posepoch_mjd, dm, dm_err,
+    binary_type, gl_deg, gb_deg.
+
+    ``pmra_ref``/``pmdec_ref`` are ATNF's reference codes for where each
+    proper motion came from (``'*'`` if ATNF gives none). They matter
+    because some ATNF proper motions are optical measurements of the
+    companion, not of the pulsar -- see
+    :func:`Binary_Pulsar_Distances.eliminating.confirm_proper_motion`.
 
     RAJ_ERR is given by ATNF in seconds of time (since RAJ's sexagesimal
     unit is hours:minutes:seconds of time); it's converted here to arcsec
@@ -77,6 +86,8 @@ def read_atnf_long_with_errors(path):
                     "pmra_err_masyr": _parse_value(fields[_FIELD_INDEX["pmra_err"]]),
                     "pmdec_masyr": _parse_value(fields[_FIELD_INDEX["pmdec"]]),
                     "pmdec_err_masyr": _parse_value(fields[_FIELD_INDEX["pmdec_err"]]),
+                    "pmra_ref": fields[_FIELD_INDEX["pmra_ref"]],
+                    "pmdec_ref": fields[_FIELD_INDEX["pmdec_ref"]],
                     "posepoch_mjd": _parse_value(fields[_FIELD_INDEX["posepoch"]]),
                     "dm": _parse_value(fields[_FIELD_INDEX["dm"]]),
                     "dm_err": _parse_value(fields[_FIELD_INDEX["dm_err"]]),

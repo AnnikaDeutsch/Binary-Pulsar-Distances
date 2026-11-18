@@ -81,6 +81,42 @@ def filter_has_proper_motion(df):
     return df[mask].reset_index(drop=True)
 
 
+def apply_pm_overrides(df, overrides_path=None):
+    """Replaces ATNF proper motions with hand-compiled radio ones.
+
+    Some ATNF proper motions are optical measurements of the companion, not
+    of the pulsar (see ``OPTICAL_PM_REFERENCES``), which makes Gaia
+    proper-motion agreement circular. ``independent_pm.csv`` (bundled)
+    collects independent radio timing/VLBI proper motions from the
+    literature for those pulsars. Rows there with no values yet are a
+    to-do list and are ignored.
+
+    Args:
+        df (pandas.DataFrame): Pulsar table from :func:`read_atnf_long_with_errors`.
+        overrides_path (str, optional): CSV with columns ``jname``,
+            ``pmra_masyr``, ``pmra_err_masyr``, ``pmdec_masyr``,
+            ``pmdec_err_masyr``, ``ref``. Defaults to the bundled
+            ``independent_pm.csv``.
+
+    Returns:
+        pandas.DataFrame: ``df`` with overridden proper motions, their
+            ``pmra_ref``/``pmdec_ref`` set to the override's ``ref``.
+    """
+    if overrides_path is None:
+        package_dir = os.path.dirname(os.path.abspath(__file__))
+        overrides_path = os.path.join(package_dir, "independent_pm.csv")
+    pm_columns = ["pmra_masyr", "pmra_err_masyr", "pmdec_masyr", "pmdec_err_masyr"]
+    overrides = pd.read_csv(overrides_path).dropna(subset=pm_columns + ["ref"]).set_index("jname")
+
+    df = df.copy()
+    for jname, override in overrides.iterrows():
+        mask = df["jname"] == jname
+        for column in pm_columns:
+            df.loc[mask, column] = override[column]
+        df.loc[mask, ["pmra_ref", "pmdec_ref"]] = override["ref"]
+    return df
+
+
 def _load_globular_cluster_names(gc_names_path=None):
     if gc_names_path is None:
         package_dir = os.path.dirname(os.path.abspath(__file__))
@@ -286,40 +322,227 @@ def get_matches(
     return pd.concat(frames, ignore_index=True).drop_duplicates()
 
 
-def confirm_proper_motion(matches_df, n_sigma=3.0):
+# Gaia DR3's astrometry spans 2014-07-25 to 2017-05-28 (34 months).
+GAIA_DR3_BASELINE_YR = 2.84
+
+_LIGHT_SECONDS_PER_AU = 499.005
+
+
+def fetch_atnf_binary_params(jnames):
+    """Fetches binary orbital parameters from the live ATNF catalogue.
+
+    The "long with errors" export read by :func:`read_atnf_long_with_errors`
+    doesn't include orbital parameters, so this queries ATNF directly via
+    ``psrqpy`` (an optional dependency, imported here only). Note it returns
+    the *current* ATNF version, which may be newer than the export.
+
+    Args:
+        jnames (iterable of str): Pulsar JNames.
+
+    Returns:
+        pandas.DataFrame: One row per pulsar with ``jname``, ``pb_days``,
+            ``a1_lts`` (projected semi-major axis of the pulsar's orbit, in
+            light-seconds), ``ecc``, ``companion_mass_msun`` and
+            ``companion_mass_incl_deg`` (ATNF's median companion mass, which
+            assumes i = 60 deg, or its minimum mass, i = 90 deg, when no
+            median is given).
+    """
+    import psrqpy
+
+    query = psrqpy.QueryATNF(
+        params=["JNAME", "PB", "A1", "ECC", "MINMASS", "MEDMASS"],
+        psrs=sorted(set(jnames)),
+    )
+    atnf = query.table.to_pandas()
+    use_median = atnf["MEDMASS"].notna()
+    return pd.DataFrame(
+        {
+            "jname": atnf["JNAME"],
+            "pb_days": atnf["PB"],
+            "a1_lts": atnf["A1"],
+            "ecc": atnf["ECC"].fillna(0.0),
+            "companion_mass_msun": np.where(use_median, atnf["MEDMASS"], atnf["MINMASS"]),
+            "companion_mass_incl_deg": np.where(use_median, 60.0, 90.0),
+        }
+    )
+
+
+def add_orbital_pm_term(matches_df, gaia_baseline_yr=GAIA_DR3_BASELINE_YR, pulsar_mass_msun=1.35):
+    """Bounds how much the companion's orbital motion can bias its Gaia PM.
+
+    The pulsar's timing/VLBI proper motion is the binary's systemic motion,
+    but Gaia measures the *companion*, and fits a straight line to its
+    position over Gaia's observing window. That fitted proper motion is the
+    systemic motion plus a weighted average of the companion's orbital
+    velocity over the window (the least-squares slope's weights are
+    positive and sum to one). So the orbital bias is at most:
+
+    - the companion's peak orbital angular speed,
+      ``2 pi alpha_c / P * sqrt((1 + e) / (1 - e))``; and
+    - ``3 alpha_c / T`` (the slope of a linear fit to positions confined to
+      an orbit of angular semi-major axis ``alpha_c``, over a window ``T``);
+      and
+    - ``18 alpha_c P / T**2``, which is much tighter for ``P << T``: the
+      orbit is periodic, so integrating the fit's weights by parts once more
+      leaves only the leftover partial orbit at the window's ends,
+
+    whichever is smaller. These assume evenly spaced Gaia epochs, which is
+    an approximation of Gaia's real scanning pattern. The companion's orbit is ``alpha_c = a_p * (M_p /
+    M_c) / d``, with ``a_p = A1 / sin(i)``. Short orbits (most MSPs)
+    average out and give ~0.01 mas/yr; only wide, long-period systems (e.g.
+    Be-star binaries) get a large term.
+
+    Every choice is made to *over*-estimate the bias, since it's used to
+    loosen :func:`confirm_proper_motion`, never to tighten it: distance is
+    the near side of the parallax (``parallax + 2 sigma``), and the
+    companion mass is ATNF's median (or minimum) mass, which for massive
+    companions is far below the true mass. Orbit orientation on the sky is
+    unknown, so the full bound applies to each axis.
+
+    Args:
+        matches_df (pandas.DataFrame): Matches with Gaia's ``parallax``,
+            ``parallax_error`` and the columns from
+            :func:`fetch_atnf_binary_params`.
+        gaia_baseline_yr (float, optional): Length of the Gaia data release's
+            observing window, in years.
+        pulsar_mass_msun (float, optional): Assumed pulsar mass (ATNF's own
+            companion-mass estimates assume 1.35).
+
+    Returns:
+        pandas.DataFrame: ``matches_df`` with an added ``pm_orbital_masyr``
+            column (NaN where any input is missing: not a binary with a
+            known orbit, or no positive near-side parallax).
+    """
+    df = matches_df.copy()
+
+    a_p_au = df["a1_lts"] / _LIGHT_SECONDS_PER_AU / np.sin(np.radians(df["companion_mass_incl_deg"]))
+    a_c_au = a_p_au * pulsar_mass_msun / df["companion_mass_msun"]
+
+    near_parallax_mas = df["parallax"] + 2.0 * df["parallax_error"]
+    near_parallax_mas = near_parallax_mas.where(near_parallax_mas > 0)
+    # 1 AU at 1 kpc subtends 1 mas, so alpha [mas] = a [AU] * parallax [mas].
+    alpha_c_mas = a_c_au * near_parallax_mas
+
+    pb_yr = df["pb_days"] / 365.25
+    ecc = df["ecc"].clip(upper=0.999)
+    peak_speed = 2.0 * np.pi * alpha_c_mas / pb_yr * np.sqrt((1.0 + ecc) / (1.0 - ecc))
+    window_bound = 3.0 * alpha_c_mas / gaia_baseline_yr
+    periodic_bound = 18.0 * alpha_c_mas * pb_yr / gaia_baseline_yr**2
+
+    bound = np.fmin(np.fmin(peak_speed, window_bound), periodic_bound)
+    df["pm_orbital_masyr"] = bound.where(peak_speed.notna())
+    return df
+
+
+# ATNF proper-motion reference codes that are *optical* measurements of the
+# companion star, not radio (timing/VLBI) measurements of the pulsar. For a
+# pulsar whose ATNF proper motion comes from one of these, comparing it
+# against Gaia only compares the star to itself (e.g. Gaia DR3 vs. Gaia DR2),
+# so agreement can't independently confirm the pulsar-companion association.
+# Found by auditing every PM reference among the 139 pulsars queried in the
+# 2026-09 full run (titles checked via psrqpy.utils.get_references()).
+OPTICAL_PM_REFERENCES = frozenset({
+    "jkc+18",  # Jennings et al. 2018: Gaia DR2 binary pulsar companions
+    "gaia18",  # Gaia Collaboration 2018: Gaia DR2
+    "qyb+15",  # Qi et al. 2015: APOP optical photographic-plate proper motions
+})
+
+
+def _pm_provenance(pmra_ref, pmdec_ref, optical_refs):
+    refs = {pmra_ref, pmdec_ref}
+    if refs & optical_refs:
+        return "optical"
+    if refs <= {"*"} or any(pd.isna(r) for r in refs):
+        return "unknown"
+    return "pulsar"
+
+
+def confirm_proper_motion(
+    matches_df, n_sigma=3.0, optical_pm_refs=OPTICAL_PM_REFERENCES, gaia_pm_systematic_masyr=0.0
+):
     """Flags Gaia candidates whose proper motion agrees with the pulsar's.
 
     Position alone doesn't confirm a physical association -- a true binary
     companion should also share the pulsar's proper motion. This compares
-    each candidate's Gaia proper motion against the pulsar's ATNF timing
-    proper motion, combining their uncertainties in quadrature.
+    each candidate's Gaia proper motion against the pulsar's ATNF proper
+    motion, combining their uncertainties in quadrature.
+
+    Some ATNF proper motions aren't measurements of the pulsar at all: they
+    were taken from optical (often Gaia) measurements of the companion (see
+    ``OPTICAL_PM_REFERENCES``). Agreement with Gaia is then circular, so
+    each row also gets a ``pm_provenance`` (``"pulsar"`` for a radio
+    timing/VLBI proper motion, ``"optical"``, or ``"unknown"`` when ATNF
+    gives no reference or the reference columns are missing) and a
+    ``pm_match_independent`` flag that only counts agreement with a
+    ``"pulsar"`` proper motion. ``pm_match`` itself is unchanged.
+
+    Two optional terms are added in quadrature to the combined uncertainty,
+    on each axis: ``gaia_pm_systematic_masyr`` (a floor for Gaia proper-
+    motion systematics, e.g. for very bright stars), and, if the input has
+    a ``pm_orbital_masyr`` column (from :func:`add_orbital_pm_term`), the
+    bound on how far the companion's orbital motion can pull its Gaia
+    proper motion away from the pulsar's (NaN counts as zero). The
+    significances *without* either term are kept as ``pm_sigma_ra_formal``
+    and ``pm_sigma_dec_formal``.
 
     Args:
-        matches_df (pandas.DataFrame): Output of :func:`get_matches`.
+        matches_df (pandas.DataFrame): Output of :func:`get_matches`. If it
+            has ``pmra_ref``/``pmdec_ref`` columns (from
+            :func:`read_atnf_long_with_errors`), they're used for provenance.
         n_sigma (float, optional): Maximum allowed combined-uncertainty
             significance, on each axis, to count as agreement.
+        optical_pm_refs (set, optional): ATNF reference codes to treat as
+            optical (non-independent) proper motions.
+        gaia_pm_systematic_masyr (float, optional): Systematic floor added
+            in quadrature to each axis's uncertainty, in mas/yr.
 
     Returns:
         pandas.DataFrame: ``matches_df`` with added ``pm_sigma_ra``,
-            ``pm_sigma_dec``, and boolean ``pm_match`` columns.
+            ``pm_sigma_dec``, ``pm_sigma_ra_formal``,
+            ``pm_sigma_dec_formal``, ``pm_provenance``, and boolean
+            ``pm_match`` and ``pm_match_independent`` columns.
     """
     df = matches_df.copy()
 
-    sigma_ra = np.sqrt(df["pmra_error"] ** 2 + df["pmra_err_masyr"] ** 2)
-    sigma_dec = np.sqrt(df["pmdec_error"] ** 2 + df["pmdec_err_masyr"] ** 2)
+    formal_var_ra = df["pmra_error"] ** 2 + df["pmra_err_masyr"] ** 2
+    formal_var_dec = df["pmdec_error"] ** 2 + df["pmdec_err_masyr"] ** 2
+    extra_var = gaia_pm_systematic_masyr**2
+    if "pm_orbital_masyr" in df.columns:
+        extra_var = extra_var + df["pm_orbital_masyr"].fillna(0.0) ** 2
 
-    df["pm_sigma_ra"] = np.abs(df["pmra"] - df["pmra_masyr"]) / sigma_ra
-    df["pm_sigma_dec"] = np.abs(df["pmdec"] - df["pmdec_masyr"]) / sigma_dec
+    diff_ra = np.abs(df["pmra"] - df["pmra_masyr"])
+    diff_dec = np.abs(df["pmdec"] - df["pmdec_masyr"])
+    df["pm_sigma_ra_formal"] = diff_ra / np.sqrt(formal_var_ra)
+    df["pm_sigma_dec_formal"] = diff_dec / np.sqrt(formal_var_dec)
+    df["pm_sigma_ra"] = diff_ra / np.sqrt(formal_var_ra + extra_var)
+    df["pm_sigma_dec"] = diff_dec / np.sqrt(formal_var_dec + extra_var)
     df["pm_match"] = (df["pm_sigma_ra"] < n_sigma) & (df["pm_sigma_dec"] < n_sigma)
+
+    if {"pmra_ref", "pmdec_ref"} <= set(df.columns):
+        df["pm_provenance"] = [
+            _pm_provenance(ra_ref, dec_ref, optical_pm_refs)
+            for ra_ref, dec_ref in zip(df["pmra_ref"], df["pmdec_ref"])
+        ]
+    else:
+        df["pm_provenance"] = "unknown"
+    df["pm_match_independent"] = df["pm_match"] & (df["pm_provenance"] == "pulsar")
     return df
 
 
 def add_gaia_distance(matches_df, min_parallax_significance=3.0):
     """Adds a Gaia-based distance estimate to each match.
 
-    Prefers Gaia DR3's own ``distance_gspphot`` (a photometric+parallax
-    distance with a proper Galactic prior) where available, falling back to
-    a naive inverse-parallax distance otherwise.
+    Uses the inverse of the Gaia parallax as the primary distance. Gaia
+    DR3's own ``distance_gspphot`` is only a backup, used when the parallax
+    is missing or non-positive (so it can't be inverted) and a GSP-Phot
+    distance exists.
+
+    GSP-Phot is deliberately *not* preferred: it fits each source's BP/RP
+    spectrum with single normal-star models that don't include white
+    dwarfs. For a white-dwarf pulsar companion it can be badly wrong while
+    reporting a deceptively tight uncertainty. For example, PSR J0337+1715's
+    companion got ``distance_gspphot`` ~ 10.9 kpc (+/- ~70 pc), but its
+    parallax (0.54 +/- 0.20 mas) gives ~1.8 kpc.
 
     A low- or negative-significance parallax (``parallax / parallax_error``
     below ``min_parallax_significance``) makes any distance estimate for
@@ -340,7 +563,7 @@ def add_gaia_distance(matches_df, min_parallax_significance=3.0):
     Returns:
         pandas.DataFrame: ``matches_df`` with added ``gaia_distance_pc``,
             ``gaia_distance_lower_pc``, ``gaia_distance_upper_pc``,
-            ``distance_method`` (``"gspphot"`` or ``"parallax_inverse"``),
+            ``distance_method`` (``"parallax_inverse"`` or ``"gspphot"``),
             ``parallax_significance``, and boolean
             ``low_parallax_significance`` columns.
     """
@@ -354,18 +577,62 @@ def add_gaia_distance(matches_df, min_parallax_significance=3.0):
     gspphot_lower = _column_or_nan("distance_gspphot_lower")
     gspphot_upper = _column_or_nan("distance_gspphot_upper")
 
-    fallback_dist = 1000.0 / df["parallax"]
-    fallback_err = np.abs(fallback_dist * df["parallax_error"] / df["parallax"])
+    parallax_dist = 1000.0 / df["parallax"]
+    parallax_dist_err = np.abs(parallax_dist * df["parallax_error"] / df["parallax"])
 
-    use_gspphot = gspphot.notna()
-    df["gaia_distance_pc"] = np.where(use_gspphot, gspphot, fallback_dist)
-    df["gaia_distance_lower_pc"] = np.where(use_gspphot, gspphot_lower, fallback_dist - fallback_err)
-    df["gaia_distance_upper_pc"] = np.where(use_gspphot, gspphot_upper, fallback_dist + fallback_err)
+    # A missing or non-positive parallax can't be inverted into a physical
+    # distance; only then fall back to GSP-Phot, if Gaia has one.
+    use_gspphot = ~(df["parallax"] > 0) & gspphot.notna()
+    df["gaia_distance_pc"] = np.where(use_gspphot, gspphot, parallax_dist)
+    df["gaia_distance_lower_pc"] = np.where(use_gspphot, gspphot_lower, parallax_dist - parallax_dist_err)
+    df["gaia_distance_upper_pc"] = np.where(use_gspphot, gspphot_upper, parallax_dist + parallax_dist_err)
     df["distance_method"] = np.where(use_gspphot, "gspphot", "parallax_inverse")
 
     parallax_significance = _column_or_nan("parallax_over_error").fillna(df["parallax"] / df["parallax_error"])
     df["parallax_significance"] = parallax_significance
     df["low_parallax_significance"] = parallax_significance < min_parallax_significance
+    return df
+
+
+# 1 AU/yr in km/s: converts an angular proper motion times a distance into a
+# physical transverse velocity (v [km/s] = this * mu ["/yr] * d [pc]).
+_AU_PER_YEAR_IN_KM_PER_S = 4.74047
+
+
+def add_transverse_velocity(matches_df):
+    """Adds a plane-of-sky (transverse) velocity estimate to each match.
+
+    Uses only the Gaia proper motion and ``gaia_distance_pc`` -- unlike
+    Jennings et al. (2018) Table 2's three velocity columns, this does not
+    apply a Lutz-Kelker distance correction or a differential-Galactic-
+    rotation correction; it's a single, simpler barycentric estimate, a
+    starting point for comparison rather than a full reproduction of their
+    method.
+
+    Args:
+        matches_df (pandas.DataFrame): Output of :func:`add_gaia_distance`,
+            with Gaia's ``pmra``, ``pmra_error``, ``pmdec``, ``pmdec_error``
+            (mas/yr) and ``gaia_distance_pc``, ``gaia_distance_lower_pc``,
+            ``gaia_distance_upper_pc`` columns.
+
+    Returns:
+        pandas.DataFrame: ``matches_df`` with added ``pm_total_masyr`` and
+            ``transverse_velocity_kms`` (+ ``_err``) columns.
+    """
+    df = matches_df.copy()
+
+    pm_total = np.sqrt(df["pmra"] ** 2 + df["pmdec"] ** 2)
+    pm_total_err = np.sqrt((df["pmra"] * df["pmra_error"]) ** 2 + (df["pmdec"] * df["pmdec_error"]) ** 2) / pm_total
+
+    distance_kpc = df["gaia_distance_pc"] / 1000.0
+    distance_err_kpc = (df["gaia_distance_upper_pc"] - df["gaia_distance_lower_pc"]) / 2.0 / 1000.0
+
+    velocity = _AU_PER_YEAR_IN_KM_PER_S * pm_total * distance_kpc
+    relative_err = np.sqrt((pm_total_err / pm_total) ** 2 + (distance_err_kpc / distance_kpc) ** 2)
+
+    df["pm_total_masyr"] = pm_total
+    df["transverse_velocity_kms"] = velocity
+    df["transverse_velocity_err_kms"] = np.abs(velocity * relative_err)
     return df
 
 
@@ -460,6 +727,11 @@ def matching_pipeline(
     backoff_base_seconds=5.0,
     query_timeout_seconds=120.0,
     checkpoint_file=None,
+    apply_independent_pm=True,
+    pm_overrides_file=None,
+    include_orbital_pm=False,
+    gaia_baseline_yr=GAIA_DR3_BASELINE_YR,
+    gaia_pm_systematic_masyr=0.0,
 ):
     """Runs the full ATNF-to-Gaia cross-match pipeline end to end.
 
@@ -485,11 +757,23 @@ def matching_pipeline(
         query_timeout_seconds (float, optional): See :func:`get_matches`.
         checkpoint_file (str, optional): See :func:`get_matches` -- recommended
             for any large run, so it can be resumed if interrupted.
+        apply_independent_pm (bool, optional): Whether to replace ATNF
+            proper motions with hand-compiled radio ones via
+            :func:`apply_pm_overrides` before matching.
+        pm_overrides_file (str, optional): See :func:`apply_pm_overrides`.
+        include_orbital_pm (bool, optional): Whether to loosen the proper-
+            motion test by each companion's possible orbital-motion bias
+            (:func:`fetch_atnf_binary_params` + :func:`add_orbital_pm_term`).
+            Requires ``psrqpy`` and a live ATNF query.
+        gaia_baseline_yr (float, optional): See :func:`add_orbital_pm_term`.
+        gaia_pm_systematic_masyr (float, optional): See :func:`confirm_proper_motion`.
 
     Returns:
         pandas.DataFrame: The final matches table (also written to ``output_file``).
     """
     df = read_atnf_long_with_errors(input_file)
+    if apply_independent_pm:
+        df = apply_pm_overrides(df, overrides_path=pm_overrides_file)
     df = filter_position_uncertainty(df, max_arcsec=max_pos_err_arcsec)
     df = filter_binary(df)
     df = filter_has_proper_motion(df)
@@ -504,7 +788,12 @@ def matching_pipeline(
         checkpoint_file=checkpoint_file,
     )
     if len(matches) > 0:
-        matches = confirm_proper_motion(matches, n_sigma=n_sigma)
+        if include_orbital_pm:
+            matches = matches.merge(fetch_atnf_binary_params(matches["jname"]), on="jname", how="left")
+            matches = add_orbital_pm_term(matches, gaia_baseline_yr=gaia_baseline_yr)
+        matches = confirm_proper_motion(
+            matches, n_sigma=n_sigma, gaia_pm_systematic_masyr=gaia_pm_systematic_masyr
+        )
         matches = add_gaia_distance(matches, min_parallax_significance=min_parallax_significance)
         if include_dm_distance:
             matches = add_dm_distance(matches)
