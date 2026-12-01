@@ -10,11 +10,29 @@ and let her review and commit them.
 
 ## Open to-do for Annika (check at the start of each session)
 
-- **Literature radio proper motions for `independent_pm.csv`**: Annika is
-  compiling these herself (item 2 of the to-do list in "Why Jennings' DR2
-  candidates are missing from DR3" below). Remind her it's open and ask
-  whether it's done; once filled, re-run `confirm_proper_motion()` on the
-  saved results to update `pm_match_independent`.
+- **DR4 release-day checklist (2026-12-02, archive back 12:00 CET).** All
+  the code prep is done (see "DR4 prep finished (2026-12-01)" below). On
+  the day:
+  1. One tiny live query to confirm the table name (`gaiadr4.gaia_source`
+     is still a guess), that `ref_epoch` = 2017.5 per row, and that the
+     columns the pipeline reads exist (`parallax`, `pmra`/`pmdec` + errors,
+     `ruwe`, `astrometric_excess_noise_sig`, `non_single_star`,
+     `distance_gspphot`, `dist`). Fix `GAIA_RELEASES["dr4"]` if needed.
+  2. Re-fetch ATNF (`fetch_atnf_catalogue`, main env) in case of a new version.
+  3. Decide `gaia_source` vs. `all_source_astrometry` (still open, see DR4
+     section). The pipeline as written cone-searches `gaia_source` only.
+  4. Run in the `pygedm` env with `release_output_paths("dr4")` and
+     `gaia_release="dr4"`. ~342 queries (131 position-only);
+     `require_proper_motion=True` cuts it to ~211.
+  5. None of the newer query code (429 handling, expanding radius) has run
+     against a live archive yet, so watch the first few pulsars.
+
+- **J0337+1715's independent PM: open question, not verified** (see
+  "Literature PMs filled in" below). The Archibald et al. (2018) timing PM
+  disagrees with Gaia DR3 by 6.6 mas/yr in Dec, far more than the triple's
+  orbits can produce. As of 2026-11-19 Annika has contacted the PI of the
+  unpublished VLBI work and is waiting to hear back. Ask whether they've
+  replied. Don't treat J0337+1715 as either confirmed or rejected until then.
 - **Back up and rewrite `full_crossmatch_results.csv` with the orbital-motion
   term on** (requested 2026-11-13, deferred to the next session). Copy it to
   a backup first (e.g. `full_crossmatch_results.pre_orbital_pm.csv`), then:
@@ -562,26 +580,36 @@ logging in to the archive.
 **Agreed to-do list (Annika: "let's make sure we do them all"):**
 1. **DR2-to-DR3 source matching.** Done for Jennings' 22 (above). Still to
    do: build it into a reusable function or notebook cell (see item 6).
-2. **Use independent PMs only.** Infrastructure done (above). Still to do:
-   compile literature radio PMs into `independent_pm.csv` for the 10 `jkc+18`/
-   `gaia18`/`qyb+15` pulsars plus J1012+5307, then re-run confirmation.
-   **Annika is compiling these values herself (decided 2026-11-13).** At the
-   start of the next session, remind her this is open and ask whether
-   `independent_pm.csv` is filled in yet. Don't fill it from memory.
+2. **Use independent PMs only.** Done (2026-11-19, see "Literature PMs
+   filled in" below). Annika's literature search found an independent PM
+   for only 2 of the 11 pulsars (J1012+5307 VLBI, J0337+1715 timing). The
+   other rows stay blank or optical. Revisit when new timing/VLBI papers
+   appear (e.g. the unpublished J0337+1715 VLBI).
 3. **Loosen the PM test sensibly.** Mostly done (2026-11-13, see "Item 3:
    orbital-motion term in the PM test" below). Still to decide: whether to
    turn `include_orbital_pm` on by default, and whether to rewrite
    `full_crossmatch_results.csv`/re-plot with it.
-4. **Position-only match mode** for pulsars without an ATNF PM or with an
+4. **Position-only match mode** (**done 2026-12-01**, except the
+   notebook update below) for pulsars without an ATNF PM or with an
    optical position (the 5 no-PM pulsars plus J1628-3205), flagged as
    position-only, not PM-confirmed. This is effectively what Jennings did.
    Also handle positions like J2129-0429's that are off by more than the
    search radius (check the `bkb+16` position against the paper).
+   **Reframed 2026-11-19, see "Completeness over purity" below:** PM
+   information is never thrown away. It becomes a candidate-quality metric
+   (`pm_match`, `pm_sigma_*`, `pm_provenance`), not a cut. A pulsar with no
+   PM is still queried, at its ATNF position epoch with a radius allowing
+   for the unknown motion.
+   **Includes updating `galactic_projections.ipynb`** (Annika, 2026-11-19):
+   its plots and tables must stop filtering on `pm_match`. Show every
+   positional candidate, with `pm_match`/`pm_sigma_*`/`pm_provenance` as
+   quality columns or marker styles.
 5. **Hand-maintained list of known binaries** that ATNF marks isolated
    (J1024-0719).
 6. **Reusable stage-by-stage diagnostic** (why did pulsar X drop out?), so it
    can be re-run straight away on DR4.
 7. **Fix the incomplete globular-cluster list** (found 2026-11-13).
+   **Done 2026-12-01 via ATNF `assoc`.**
    `gc_pulsar_names.csv` is missing at least J0024-7204E/J/U/X (47 Tuc),
    J2129+1210C (M15) and J1910-5959A (NGC 6752; its cluster membership is
    debated), so they get past `filter_in_globular()`. J0024-7204U was
@@ -601,6 +629,298 @@ logging in to the archive.
    add `non_single_star`/`astrometric_excess_noise_sig` (not in the default
    cone-search columns) and a high-RUWE flag, and for NSS sources prefer
    the NSS astrometry over the single-star `gaia_source` values.
+
+### Completeness over purity (Annika's decision, 2026-11-19)
+
+**The cross-match should favour completeness over purity:** more false
+positives are acceptable if it means more true positives. Prompted by
+J0337+1715, whose optical counterpart is confirmed many times over but
+which dropped to `pm_match=False` because of a discrepant timing PM.
+Consequences:
+- **`pm_match` is a flag, not a cut.** It says "look into this more
+  deeply", not "reject". The pipeline already keeps every candidate in its
+  output; what has to change is how results are *presented and counted*
+  (`galactic_projections.ipynb`'s plots/tables, the headline "N confirmed"
+  numbers in this file). Show all positional candidates, with PM agreement,
+  PM provenance and parallax significance as quality columns. Don't filter
+  on `pm_match`.
+- **Pre-query cuts should drop as little as possible.** See items 4 (no-PM
+  pulsars still queried), 12 (no position cut) and 14 (must-query list).
+  Every remaining cut needs a reason it can't be a flag instead.
+- Final candidate status then comes from the literature vetting in item 12.
+
+Items 9-12 were added 2026-11-18, after tracing why PSR J2108+4516 (a
+CHIME pulsar with a G = 11 OB-star companion in a 269-day orbit) never
+reached the Gaia query.
+
+9. **Refresh the ATNF export before the DR4 run.** **Done 2026-11-19 via
+   psrqpy (Annika chose psrqpy over web exports, see "ATNF via psrqpy"
+   below).** Original notes: `all_atnf.csv` predates
+   J2108+4516's timing solution (Andersen et al. 2022, `afm+22`). Our export
+   still has only its CHIME discovery entry (`gac+20`): position to the
+   nearest arcmin, no PM, `binary_type='*'`. So it fails the position,
+   binary *and* PM filters. The live ATNF catalogue (v2.8.1, checked via
+   psrqpy) has a DD binary solution, P_b = 269.4 d, e = 0.087, `BINCOMP=MS`,
+   and a precise position/PM. Gaia DR3 has a source 0.10" away: G = 10.98,
+   parallax 0.306 +/- 0.014 mas (22σ, ~3.3 kpc), Teff_gspphot ~36000 K,
+   RUWE 0.98, `astrometric_excess_noise_sig` = 16. The DM changed too
+   (82.4 -> 83.54). Other recently timed binaries are probably missing the
+   same way. Either re-export from the ATNF web page in the same "long with
+   errors" format, or read from psrqpy directly. The second fits the
+   "generalize" goal better, and `fetch_atnf_binary_params()` already uses
+   psrqpy.
+10. **Add Gaia-release ref codes to `OPTICAL_PM_REFERENCES`.** Done
+    (2026-11-19). Audited all 145 PM ref codes in live ATNF v2.8.1 (titles
+    via `psrqpy.utils.get_references()`), then checked each ambiguous one
+    against Gaia DR3 directly. Added: `gbv+21` (Gaia EDR3; J2108+4516),
+    `vb21` (Vasiliev & Baumgardt 2021, Gaia EDR3 globular-cluster mean PMs,
+    **416 PM entries**: any Gaia star in a cluster would "confirm" against
+    them), `dbc+24` (J1910-5320, matches its Gaia DR3 source to rounding),
+    `vbj+24` (J0210+5845, matches a Gaia DR3 star's PM to the last digit).
+    Checked and left out: `kzk+24` (J1641+8049) and `cvc+24` (J1227-6208)
+    have no Gaia source within 3", so they must be timing values. The HST
+    papers (`cbmt96`, `wel+10`) are isolated neutron stars. None of the new
+    codes appear in our old export, so the saved DR3 results are unchanged.
+    Re-audit after each ATNF update.
+    **J0210+5845 is another J2108+4516-type miss:** its B6 V companion
+    (G = 13.4, Gaia DR3 506872734406973312, van der Wateren et al. 2024)
+    is **15.8" from ATNF's position** (LOFAR, `tbc+20`, stated errors
+    ~1"). So even with item 12's position cut removed, a 1" search can't
+    find it. Belongs on the must-query list (item 14).
+11. **ATNF zero position errors are ambiguous.** 56 pulsars with positions
+    given only to the nearest minute or degree have their error written as
+    `0.0e+00`. `filter_position_uncertainty()` reads that as 0" and keeps
+    them. None reached the Gaia query in 2026-09 (the binary/PM filters
+    removed them), so results aren't affected. But a bare `0` can also mean
+    "too small to print": J1738+0333 (Freire et al. 2012, `fwe+12`) has RA
+    `17:38:53.9658386` with error `0`, which the parser turns into NaN. So
+    it's the one pulsar the position cut alone removed from the 2026-09 run.
+    The parser should tell these cases apart, e.g. by the number of digits
+    given in the position string. Also, J1812-20's Dec is written as decimal
+    arcmin (`-20:58.1`), so its stated 0.5 error is probably arcmin, not
+    arcsec.
+12. **Drop the position-uncertainty cut; vet candidates from the literature
+    instead (Annika's decision, 2026-11-18, not implemented yet).** ATNF
+    is often missing precise positions/PMs that exist in the literature
+    (J2108+4516 above; J1628-3205 in the table above). So
+    `filter_position_uncertainty()` should no longer remove pulsars.
+    Instead, every candidate the pipeline produces gets confirmed by hand
+    (or semi-automatically) against the literature, which also adds
+    information Gaia and ATNF don't have. Things to settle when
+    implementing:
+    - **Search radius.** With a fixed 1" radius, a pulsar whose ATNF
+      position is arcmin-scale won't find its companion even if it's
+      queried. Options: scale the radius with the stated error (capped, and
+      treat ambiguous zeros as unknown, see item 11), or keep 1" and rely
+      on item 9's fresh export for precise positions.
+    - **Bigger radius means more chance alignments,** especially in the
+      Galactic plane, so this pairs naturally with a false-match
+      probability per candidate.
+    - **Interaction with item 4.** Most poor-position pulsars also lack a
+      PM, so dropping this cut changes little unless the PM filter is also
+      relaxed into item 4's position-only mode. On the 2026-09 data alone,
+      dropping it adds just one pulsar (J1738+0333, see item 11).
+    - **A literature-vetting record** (per-candidate notes, refs, any
+      better position/PM/distance found) should live somewhere structured,
+      e.g. a CSV next to `independent_pm.csv`, so it carries over to DR4.
+13. **A "known companions" recovery test (Annika's idea, 2026-11-19).** A
+    test with a hand-kept list of pulsars whose optical companions are
+    established and Gaia-detectable. It fails if the pipeline doesn't
+    recover each one as a match to the right Gaia source. Notes for
+    building it:
+    - **Seed list:** Jennings et al.'s 22 DR2 companions, already traced
+      to DR3 `source_id`s in `jennings_dr2_in_dr3.csv`, plus J2108+4516
+      (item 9). Store the expected `source_id` per release, and check the
+      match by ID, not just "something within 1 arcsec".
+    - **"Within Gaia's sensitivity"** is easiest to define per release by
+      only listing companions that have a known `source_id` in that
+      release, rather than a G-magnitude cut.
+    - **Today's known misses** (the 13 traced in the table above) would make
+      it fail on day one. Mark each with `pytest.mark.xfail(strict=True,
+      reason=...)` naming the cause (no ATNF PM, PMDEC sign typo, etc.). An
+      unexpected miss then fails, and a fixed one shows as XPASS, which
+      flags that the xfail should be removed.
+    - **Two modes:** a fast offline version against a saved results file
+      (a regression check after any filter or confirmation change), and a
+      slow live-query version (mark it so it can be skipped by default),
+      to run right after the DR4 release.
+    - **Pairs with item 6:** on a failure, report which stage dropped the
+      pulsar, not just that it's missing.
+14. **Must-query list of pulsars with known optical companions.** File
+    received 2026-11-19: `pulsars_w_known_optical_comps.txt` (repo root,
+    one name per line, J or B names). These pulsars have known MS or WD
+    optical companions and must always reach the Gaia query stage,
+    bypassing every pre-query cut (poor ATNF position, missing PM, ATNF
+    calling them isolated, ...). **Done 2026-12-01** (see "DR4 prep
+    finished"); now `Binary_Pulsar_Distances/known_optical_companions.csv`. Traced through the cuts
+    against ATNF v2.9.0:
+
+    | Pulsar | Status |
+    |---|---|
+    | J1903+0327, B1259-63 (J1302-6350), J2108+4516 | pass all cuts already |
+    | J0045-7319 (SMC), J1740-3052 | cut: no PM |
+    | J1638-4725 | cut: no PM, position error 1.1"/3" |
+    | J0210+5845 | cut: Dec error exactly 1.0" (cut is `< 1`), no timing `BINARY` model (47-yr orbit is optical); companion 15.8" from ATNF position |
+    | J0435+3233 | **not in ATNF v2.9.0**; values from its discovery paper (below) |
+    | ~~J2010+5845~~ | a typo for J0210+5845 (Annika, 2026-12-01) |
+
+    Design (agreed in outline 2026-11-19):
+    - Apply it as an override *after* the filters: union the must-query
+      pulsars back in, flagged (e.g. `forced_query=True`), rather than
+      special-casing each filter.
+    - **Expanding search radius** (Annika, 2026-11-19): for must-query
+      pulsars (and other special cases), if the first 1" query finds
+      nothing, search again at a larger radius. **Save the position offset
+      of the nearest likely source as a flag/column** (e.g.
+      `nearest_offset_arcsec`), so far-off matches like J0210+5845's 15.8"
+      are visible rather than silent. Radius steps and cap still to choose.
+      A larger radius means more chance alignments, especially in the
+      plane; DR4's `optical_pair` table may help there.
+    - Pulsars with no PM (J0045-7319, J1740-3052, J1638-4725) can't be
+      propagated to the Gaia epoch, so their search radius has to allow for
+      the unknown motion (ties to item 4).
+    - It overlaps items 5 (known binaries ATNF calls isolated) and 13 (the
+      recovery test's seed list); probably one file serves all three. It
+      may need optional per-pulsar columns (position, epoch, radius) for
+      pulsars not in ATNF or with bad ATNF positions.
+15. **False-alarm probability for every candidate (Annika, 2026-12-01;
+    to develop later, not started).** Every pulsar that reaches the
+    candidates list gets checked by hand anyway (item 12), so a wrong
+    nearest source isn't fatal: the expanding search stops at the first
+    radius with any source, so a chance source closer in can be taken for
+    the companion, but the pulsar stays on the list rather than being cut.
+    A per-pulsar false-alarm probability tells the manual check how much to
+    trust each match. Notes for building it:
+    - Basis: the local Gaia source density around each pulsar (e.g. a
+      larger annulus query, or Gaia's own density maps), giving the chance
+      of at least one unrelated source within the radius actually used
+      (`search_radius_arcsec`) or within `offset_arcsec`. It matters most
+      for expanded radii and in the Galactic plane.
+    - Could also use magnitude (bright sources are rarer), DR4's
+      `optical_pair` table, and PM/parallax agreement to turn it into a
+      likelihood ratio rather than a pure positional probability.
+    - Output: a column per candidate (and per pulsar), shown in the
+      notebook tables and the literature-vetting record.
+
+## DR4 prep finished (2026-12-01)
+
+Done the day before release, offline only (the archive was down), in
+the `pygedm` env. 58 offline tests pass. The live pipeline test hasn't
+been run since. A dry run of the whole pipeline on
+`atnf_snapshot_v2.9.0.csv`, with `psr_to_gaia` faked, worked end to end.
+
+- **DR4 reference epoch J2017.5**, from ESA's DR4 page
+  (https://www.cosmos.esa.int/web/gaia/dr4), now in `GAIA_RELEASES["dr4"]`.
+- **Item 7 (GC filter): done.** `filter_in_globular()` also drops pulsars
+  whose ATNF `assoc` says `GC` (`use_assoc=True`). On v2.9.0 that removes
+  the 19 cluster pulsars the name list missed (228 -> 209).
+- **Item 3 (orbital term): on by default.** `include_orbital_pm=True`.
+  New `add_binary_params()` takes orbits from the snapshot's own
+  `pb_d`/`a1_lts`/`ecc` columns (median companion mass from the mass
+  function, which reproduces ATNF's MEDMASS exactly). No psrqpy needed, so
+  it works in the `pygedm` env. It falls back to `fetch_atnf_binary_params()`
+  for text exports, and skips with a warning if psrqpy is missing. On the
+  saved DR3 results it flips exactly B1259-63 and J2032+4127, as before.
+  `full_crossmatch_results.csv` has **not** been rewritten.
+- **Item 8 (binarity flags): done, flags only.** `add_binarity_flags()`
+  adds `high_ruwe` (> 1.4), `significant_excess_noise` (sig > 2),
+  `gaia_non_single_star` and `binarity_hint`. Never a cut. The cone search
+  already keeps every Gaia column, so DR4's `astrometry_origin` comes
+  through. Still to do: prefer NSS astrometry over `gaia_source` values for
+  NSS sources.
+- **Item 4 (position-only mode): done.** `matching_pipeline()` no longer
+  drops pulsars without a PM (`require_proper_motion=False`). They're
+  searched at their catalogue position with radius `1" + 30 mas/yr x
+  |Gaia epoch - posepoch|` (`no_pm_assumed_masyr`), and flagged
+  `position_only=True` with `pm_provenance="none"`. This adds 131 pulsars
+  on v2.9.0.
+- **Item 14 (must-query list): done.**
+  `Binary_Pulsar_Distances/known_optical_companions.csv` replaces
+  `pulsars_w_known_optical_comps.txt` (the `.txt` is now unused; delete it
+  when convenient). The new file has a required `name` (J or B name) plus
+  optional columns that override or supply values: sexagesimal
+  `raj`/`decj`, `raj_err_s`, `decj_err_arcsec`, PMs (with `pm_method`),
+  `posepoch_mjd`, `dm`, orbit, `ref`, `gaia_dr3_source_id` (the expected
+  companion, for item 13) and `notes`. `add_known_companions()` sets
+  `forced_query`, appends non-ATNF pulsars (`in_input_catalogue=False`),
+  and `matching_pipeline()` unions them back in after the cuts
+  (`force_known_companions=True`). On v2.9.0 that adds J0210+5845 and
+  J1638-4725.
+- **Expanding search radius: done.** In `get_matches()`, a forced pulsar
+  whose search is empty is re-searched at 3", 10", then 30"
+  (`expand_radii_arcsec`). It stops at the first radius with any source,
+  so a chance source close in could hide the real one further out. Every
+  match row has `search_radius_arcsec`, `offset_arcsec` (from Gaia's
+  `dist`) and `nearest_offset_arcsec`.
+- Total to query on v2.9.0: **342** (209 with PM, 131 position-only, plus
+  J0210+5845 and J0435+3233).
+
+### PSR J0435+3233 (added 2026-12-01)
+
+Yang et al. 2026, "The PSR J0435+3233 Triple System",
+https://arxiv.org/abs/2608.01227 (values given by Annika, checked against
+the paper's Table 1). An extreme gamma-ray MSP in a hierarchical triple:
+an inner 8.0-d orbit with a He white dwarf, and an outer 73.5-yr orbit with
+a G-type subgiant tertiary (0.98(12) Msun, 2.1(4) kpc). Not in ATNF v2.9.0,
+so its whole entry lives in `known_optical_companions.csv`.
+- FAST timing (Table 1): RA 04h35m33.760877(3)s, Dec +32d33'07.93339(18)",
+  PMRA 1.31(4), PMDec -3.2(2) mas/yr, data span MJD 59101-60877, single
+  reference epoch MJD 59997.5 (used as `posepoch_mjd`), DM 37.32427(7),
+  Pb1 7.9981682063(4) d, x1 7.97814982(10) lt-s, e1 0.000162850(15).
+- Tertiary in Gaia DR3: source 171833395176138240, G = 16.65, parallax
+  0.466(78) mas, PM 0.694(84), -3.530(63) mas/yr, about 10 mas from the
+  pulsar at MJD 59997.5.
+- **Expect `pm_match=False` for the true companion.** The tertiary's PMRA
+  differs from the pulsar's by about 6.6 sigma, because both move on the
+  73-yr outer orbit. `add_orbital_pm_term` only knows the inner orbit
+  (0.0006 mas/yr), so it can't absorb this. Like J0337+1715, it's a
+  "pm_match is a flag, not a cut" case. DR4's `nss_multiple_orbits` or
+  epoch astrometry could fit the outer orbit.
+
+## Literature PMs filled in (2026-11-19)
+
+Annika compiled literature PMs for the 11 pulsars in `independent_pm.csv`
+(via a Claude Sheets copy: https://claude.ai/artifact/K9zWmuB4sLFR95jrbkLrUJ;
+its J1431-4715 row still holds values for the wrong source, ignore them;
+the CSV is the source of truth). The CSV has a new required **`method`**
+column (`timing` / `VLBI` / `optical`). `apply_pm_overrides()` writes it to
+a `pm_method` column, and `confirm_proper_motion()` takes provenance from
+it for overridden rows (`PM_OVERRIDE_METHODS`), so an optical literature PM
+(PPMXL, UCAC4, ...) is never counted as independent. Refs are author-year
+strings, not ATNF codes, which is fine (only the method matters now).
+
+| Pulsar | Method, ref | vs. Gaia DR3 |
+|---|---|---|
+| J1012+5307 | VLBI, Ding et al. (2020b) | agrees (0.2σ, 2.0σ): **new independent confirmation** |
+| J0337+1715 | timing, Archibald et al. (2018) | RA 4.9σ, **Dec 25.7σ**: now `pm_match=False` |
+| J1048+2339 | optical (PPMXL), Roeser et al. (2010) | agrees, not independent |
+| J1417-4402 | optical (UCAC4), Strader et al. (2015) | agrees, not independent |
+| J1653-0158 | optical?, Romani et al. (2014) | agrees, not independent |
+
+The others (J1227-4853, J1431-4715, J1723-2837, J2032+4127, J2129-0429,
+J2339-0533) have no independent PM in the literature. J1431-4715 briefly
+had a value that turned out to be for the wrong source.
+
+`full_crossmatch_results.csv` was updated in place: ATNF ref columns merged
+in, overrides applied, `confirm_proper_motion()` re-run. The pre-change copy
+is `full_crossmatch_results.pre_independent_pm.csv`. The orbital-motion term
+is still **not** applied to it. `pm_match=True` goes from 13 to 12 (J0337+1715
+drops). **Independent + reliable parallax: J0437-4715, J1012+5307,
+J1023+0038** (3; B1259-63 would make 4 once the orbital-term rewrite is
+done). `galactic_projections.ipynb` hasn't been re-run since.
+
+**J0337+1715 (the triple system) is unexplained.** Annika's view: the
+discrepancy is probably real physics/systematics of the triple. But the
+outer orbit (P_b2 = 327.26 d, A1_2 = 74.67 lt-s, i ~ 39°) puts the inner
+binary on a ~0.24 AU orbit, ≤0.22 mas at the near-side parallax. The
+orbital bias on Gaia's PM is then ≤0.2-0.4 mas/yr, with an absolute
+ceiling (peak orbital angular speed) of 1.5 mas/yr (3.3 even at sin i =
+0.3). The inner 1.6-d orbit is negligible. The Dec offset is 6.6 mas/yr, so
+the triple's orbits can't explain it on their own. Still open. VLBI has
+reportedly been taken but not published; that would settle it. The live
+ATNF PM (4.8 ± 0.5, -4.4 ± 0.5, `jkc+18`) is just Gaia DR2. Hipparcos is
+out (G = 18.05), but DR4 epoch astrometry spans ~6 cycles of the 327-d
+orbit and could fit the outer orbit directly.
 
 ## Item 3: orbital-motion term in the PM test (2026-11-13)
 
@@ -640,11 +960,134 @@ file *not* rewritten):
   isn't independent.
 - J1955+2908 (P = 117 d) gets 0.28 mas/yr but stays far off (7-12σ).
 
+## ATNF via psrqpy (2026-11-19)
+
+Item 9's resolution. `atnf.py` now has:
+- `fetch_atnf_catalogue(snapshot_dir=".")`: psrqpy downloads ATNF's own
+  full-database tarball (same data as the web page), checking for a newer
+  version (`checkupdate=True`). It converts to the pipeline's column schema
+  and **saves a snapshot CSV** named by version (`atnf_snapshot_v2.9.0.csv`).
+  The first 17 columns match `read_atnf_long_with_errors()`. Extra
+  columns: `bname`, `pos_ref`, `pb_d`, `a1_lts`, `ecc` (+ errors),
+  `bincomp`, `assoc`, `psr_type`, `atnf_version`. `version="2.8.1"` pins
+  an old one.
+- `read_atnf_snapshot()` needs no psrqpy (works in the `pygedm` env), and
+  `read_atnf()` accepts either a snapshot or a text export (it checks for a
+  `jname,` header). `matching_pipeline()` now reads its input with
+  `read_atnf()`, so **pass it a snapshot for the DR4 run**.
+- psrqpy reads errors in last-digit units, so **item 11 is fixed for
+  snapshots**: J1812-20's Dec error comes out as 300", and J1738+0333's RA
+  error as a real 6e-6 s rather than 0. Exactly-0 errors (4 RAJ) are
+  treated as unknown, and a missing POSEPOCH falls back to PEPOCH.
+- psrqpy is optional (imported only inside the fetch functions) and isn't
+  in the `pygedm` env. Workflow: fetch the snapshot in the main env, run
+  the pipeline on it in the `pygedm` env.
+
+**First fetch found ATNF v2.9.0** (4503 pulsars; we'd been using v2.8.1,
+4393). Snapshot `atnf_snapshot_v2.9.0.csv` is in the repo root (not
+gitignored; ~1 MB, Annika to decide whether to commit). Filter chain,
+old export vs v2.9.0: all 3320 -> 4503, position 1844 -> 2212, binary
+292 -> 437, PM 151 -> 291, not-GC 139 -> **227 to query** (89 new,
+including J2108+4516; J0636+5129 renamed J0636+5128). So a DR4 run is
+~60% longer than the DR3 one. Also:
+- **19 globular-cluster pulsars get past `gc_pulsar_names.csv`** (47 Tuc
+  E/J/U/X, Terzan 5 ao/ap/aq/au/ax, M15 C, NGC 6752 A, J1518+0204B,
+  J1623-2631, J1641+3627B, J1740-5340A, J1750-3703A, J1804-0735,
+  J1807-2459B, J1911+0101A). ATNF's `ASSOC` column flags every one as
+  `GC`. **Item 7's fix: filter on `assoc` containing `GC`** instead of the
+  name list. Not done yet.
+- 25 of the 227 have a Gaia-derived ATNF PM (`OPTICAL_PM_REFERENCES`), so
+  they get `pm_provenance=optical` (many of them are the GC pulsars,
+  through `vb21`).
+- `pb_d`/`bincomp` would also let `filter_binary()` keep binaries with no
+  timing `BINARY` model (J0210+5845; item 5). Not done yet.
+- `fetch_atnf_binary_params()` still queries psrqpy separately; it could
+  read the snapshot's orbital columns instead.
+
 ## Planned: Gaia DR4 re-run (release 2026-12-02)
 
 Gaia DR4 is due out on **2026-12-02**. Annika wants to re-run the ATNF
 cross-match on it as soon as it's public, so the prep work needs to be done
 *before* release day.
+
+**Once DR4 is live and its values are confirmed, make it the default
+release** (Annika, 2026-11-19): set `DEFAULT_GAIA_RELEASE = "dr4"` in
+`eliminating.py` and update the docstrings/README that say DR3 is the default.
+
+**ESA's DR4 table list** (`cosmos-datatable-export.csv`, repo root, exported
+by Annika 2026-11-19 from ESA's DR4 data-model pages). What it settles and
+raises:
+- **Time span 2014-07-25 to 2020-01-20** (66 months, from `science_alerts`):
+  `GAIA_RELEASES["dr4"].baseline_yr = 5.49` is filled in from this. The
+  table names have no schema prefix, so `gaiadr4.` is still a guess.
+- **Reference epoch J2017.5**, from ESA's DR4 content page
+  (https://www.cosmos.esa.int/web/gaia/dr4, checked 2026-12-01), now set in
+  `GAIA_RELEASES["dr4"]`, so DR4 is no longer locked. Still confirm the
+  schema name and the per-row `ref_epoch` against the live archive on
+  release day.
+- **`gaia_source` is a subset in DR4.** It has 2.0 billion rows, "sources
+  considered to have both high-quality astrometry and high-quality
+  photometry". `all_source_astrometry` (+ `all_source_photometry`,
+  `all_source_flags`) has 2.79 billion: "nearly all sources". Under
+  completeness over purity, a faint companion might be only in
+  `all_source_*`. **Decide which to cone-search** (or search both). This is
+  probably the most important DR4 design question.
+- **Source IDs aren't stable**: `dr3_neighbourhood` says not to look up a
+  DR3 source in DR4 by the same `source_id`. The DR3-vs-DR4 comparison and
+  the item 13 recovery test must go through this table.
+- **Relevant new or expanded tables:** `nss_two_body_orbit`,
+  `nss_acceleration_astro`, **`nss_multiple_orbits`** (>2 bodies, e.g.
+  J0337+1715), **`nss_masses`**, `epoch_astrometry` / `epoch_photometry`
+  (DataLink, per source), `vari_eclipsing_binary`,
+  **`vari_compact_companion`** (6,224 compact-companion candidates; worth
+  cross-matching against pulsars directly), **`optical_pair`** (chance
+  alignments; useful against false positives from bigger search radii),
+  `spurious_signal`, and `rvs_two_body_orbit`.
+
+**DR4 tables ranked by importance to this project** (from
+`cosmos-datatable-export.csv`, 2026-11-19; names without the unconfirmed
+`gaiadr4.` prefix):
+
+*Essential: the cross-match itself.*
+1. **`gaia_source` and/or `all_source_astrometry`** (+ `all_source_photometry`,
+   `all_source_flags`): what we cone-search. `gaia_source` is only the
+   high-quality subset (2.0 B of 2.79 B sources). Completeness over purity
+   argues for `all_source_*`, at least as a second pass for pulsars with no
+   `gaia_source` match. Decide before the run.
+2. **`dr3_neighbourhood`**: DR4 <-> DR3 source mapping (IDs aren't stable).
+   Needed for the DR3-vs-DR4 comparison and the item 13 recovery test.
+
+*High value: confirming candidates and new science.*
+3. **`nss_two_body_orbit`**, **`nss_acceleration_astro`** and
+   **`nss_multiple_orbits`**: an orbit or acceleration solution for a
+   candidate is strong evidence of a real companion. Gaia's orbital period
+   can be compared with the timing `pb_d`, and for NSS sources the NSS
+   astrometry beats the single-star values (item 8). `nss_multiple_orbits`
+   covers triples like J0337+1715.
+4. **`nss_masses`**: masses from Gaia orbit solutions. Directly relevant to
+   the pulsar-mass idea (Hipparcos-Gaia section).
+5. **`epoch_astrometry`** (DataLink, per source): lets us fit the
+   companion's orbit ourselves (J0337+1715's 327-d outer orbit, J2108+4516,
+   B1259-63) and is the DR4 route to masses for systems too faint for
+   Hipparcos.
+6. **`epoch_photometry`** (DataLink): light curves of spider companions
+   folded on the timing period (the undergrad-project idea), plus
+   irradiation/ellipsoidal checks that a candidate really is the companion.
+
+*Useful: false positives, vetting and finding new candidates.*
+7. **`optical_pair`**: known chance alignments. Matters more once the search
+   radius expands (item 14).
+8. **`vari_compact_companion`** (6,224 compact-companion candidates) and
+   **`vari_eclipsing_binary`**: cross-match these against ATNF directly,
+   both as independent support and to find companions the positional
+   search misses.
+9. **`spurious_signal`** and **`all_source_flags`**: quality checks for
+   individual candidates.
+10. **`ap_xp`** (GSP-Phot, FLAME), **`ap_hot`**, **`ap_class`**: companion
+    classification (WD / MS / Be). Remember GSP-Phot distances failed for a
+    WD in DR3 (J0337+1715), so use them for typing, not distances.
+11. **`rvs_two_body_orbit`** / **`all_source_rvs`**: radial-velocity orbits for
+    bright companions (Be/OB systems like B1259-63, J2108+4516).
 
 **Still to research (not done yet):** what DR4 actually contains and how it
 differs from DR3. Check against ESA's official DR4 documentation (Gaia
@@ -666,21 +1109,53 @@ Specifically, pin down:
   non-single-star/orbit catalogue, both worth checking for our candidates.
   Epoch astrometry could also feed the Hipparcos-Gaia idea below.
 
-**Code that's hardcoded to DR3 today** (`Binary_Pulsar_Distances/eliminating.py`):
-- `psr_to_gaia()`: `gaia_epoch = Time("2016.0", ...)` (line ~162) and
-  `Gaia.MAIN_GAIA_TABLE = "gaiadr3.gaia_source"` (line ~173).
-- DR3 is named in the docstrings of `psr_to_gaia()`, `get_matches()`,
-  `add_gaia_distance()` and `matching_pipeline()`.
+**Code prep: done (2026-11-19).** Annika is researching DR4's schema
+herself. In `eliminating.py`:
+- **Release config.** `GaiaRelease` (name, table, `epoch_jyear`,
+  `baseline_yr`) and `GAIA_RELEASES = {"dr3": ..., "dr4": ...}`.
+  `get_gaia_release()` **refuses a release whose epoch or baseline is still
+  `None`**, so DR4 can't be run until its values are filled in from ESA's
+  docs. Guessing the epoch would silently shift every search position. The
+  `"dr4"` table name `gaiadr4.gaia_source` is also a guess, so confirm it.
+  `psr_to_gaia()`, `get_matches()` and `matching_pipeline()` take
+  `gaia_release=` (default `"dr3"`). The table is now passed to
+  `cone_search_async(table_name=...)` instead of setting the global
+  `Gaia.MAIN_GAIA_TABLE`. `matching_pipeline()`'s `gaia_baseline_yr`
+  defaults to the release's own. `GAIA_DR3_BASELINE_YR` is kept as an alias.
+- **Per-release files.** `release_output_paths("dr4")` gives
+  `full_crossmatch_dr4_results.csv` / `full_crossmatch_dr4_checkpoint.csv`.
+  Every match row gets a `gaia_release` column. Two guards:
+  - a checkpoint records its release in a `<checkpoint>.release` sidecar,
+    and resuming it with another release is refused (so is one with
+    progress but no sidecar);
+  - `matching_pipeline()` refuses to overwrite an `output_file` whose
+    `gaia_release` differs or is missing.
 
-**Prep plan (to do before 2026-12-02):** make the Gaia release a parameter
-(table name + reference epoch together, e.g. a small per-release config),
-thread it through `get_matches()`/`matching_pipeline()` with DR3 as the
-default, and name checkpoint/result files per release so a DR4 run can't
-overwrite `full_crossmatch_results.csv` from DR3. Then a DR3-vs-DR4
-comparison is just loading two result files, mirroring the existing
-Jennings DR2-vs-DR3 comparison. Budget run time from the DR3 run: a few
-hours serial for ~139 pulsars, and the archive is likely to be slow and
-overloaded right after release.
+  The existing DR3 artifacts were tagged by hand (`gaia_release=dr3` column
+  added to `full_crossmatch_results.csv`, `full_crossmatch_checkpoint.csv.release`
+  written), but **kept their old unsuffixed names**, since
+  `galactic_projections.ipynb` reads `full_crossmatch_results.csv`. Rename
+  both and update the notebook when it's next re-run.
+- **HTTP 429.** astroquery raises a bare `requests.HTTPError("Error 429:
+  ...")` with no status code, so `_is_rate_limited()` matches the message.
+  A 429 waits `rate_limit_wait_seconds` (300) **without using up
+  `max_retries`**, up to `max_rate_limit_waits` (12, i.e. an hour). After
+  that it raises `GaiaRateLimitError`, which `get_matches()` lets stop the
+  run rather than marking every remaining pulsar as failed. Resume it from
+  the checkpoint.
+- Not done, possibly worth it: the 429s come from timed-out *async* jobs
+  piling up in the queue. Synchronous queries (`Gaia.launch_job`) were fast
+  (~1 s) and may avoid the queue entirely. Test before the archive goes
+  down if there's time.
+
+Budget run time from the DR3 run: a few hours serial for ~139 pulsars, and
+the archive is likely to be slow and overloaded right after release.
+
+**Archive downtime: the Gaia ESA Archive is down from 2026-11-25 12:00 CET
+until the DR4 release on 2026-12-02 12:00 CET** (seen in a banner the
+archive returned to queries on 2026-11-18). Any live DR3 queries needed to
+test the DR4 prep (refactor, 429 handling, binarity columns, a refreshed
+ATNF export per to-do item 9) must happen **before Nov 25**.
 
 ## Idea: Hipparcos-Gaia astrometric accelerations to measure pulsar masses
 
@@ -709,6 +1184,11 @@ Annika still needs to dig into the details of Kyle's method.
   bright, massive-star companions (e.g. Be-star binaries like PSR B1259-63
   and PSR J2032+4127, both in Jennings et al.'s DR2 list but not in our DR3
   candidates -- worth understanding why).
+  **PSR J2108+4516** (found 2026-11-18, see to-do item 9) is another good
+  candidate: G = 10.98 OB-star companion, P_b = 269 d, 22σ parallax, and
+  `astrometric_excess_noise_sig` = 16 (consistent with orbital motion).
+  G ~ 11 is near Hipparcos's faint limit, so check whether it's in the
+  Hipparcos-Gaia acceleration catalogues above.
 - **Orbital period.** The acceleration method is most sensitive to orbits of
   roughly years to centuries. Short orbits (most MSP binaries, P ~ hours to
   days) average out over each mission's observing window and show no
