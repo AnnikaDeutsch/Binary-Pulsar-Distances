@@ -6,9 +6,13 @@
 This package, PSRmatch, cross matches pulsars with Gaia to identify pulsar binary companions that are typically
 detectable in the Gaia (optical) wavelengths. It does this by taking in a list of pulsars, running them through
 a number of criteria to look at only those potentially useful in pulsar timing (position uncertainty, binary
-status, not in a globular cluster), searching in a small radius around the positions of each of the remaining
-pulsars (propagated to the Gaia epoch using each pulsar's proper motion), and gives back a list of any Gaia DR3
-sources found in that search. These sources are potentially binary companions to some of the original input
+status, not in a globular cluster, using ATNF's own `ASSOC` field), searching in a small radius around the positions of each of the remaining
+pulsars (propagated to the Gaia epoch using each pulsar's proper motion, or searched position-only with a
+wider radius when no proper motion is known), and gives back a list of any Gaia
+sources found in that search. Pulsars with established optical companions
+(`Binary_Pulsar_Distances/known_optical_companions.csv`, which can also supply literature positions and proper
+motions, or whole entries for pulsars ATNF doesn't have yet) are always queried, whatever the cuts say, with a
+search radius that expands until something is found; each match records its offset from the pulsar. These sources are potentially binary companions to some of the original input
 pulsars.
 
 The end goal is to use confirmed companions to improve distance estimates for the pulsars, since Gaia parallaxes
@@ -16,10 +20,13 @@ are often better constrained than pulsar-timing or dispersion-measure-based dist
 the full pipeline is implemented: position-based cross-matching against Gaia DR3, confirming candidates by
 proper-motion agreement (`confirm_proper_motion`, which also flags whether the pulsar's catalogued proper
 motion is an independent radio measurement or was taken from optical data of the companion;
-`apply_pm_overrides` substitutes hand-compiled radio proper motions, and `add_orbital_pm_term` optionally
-allows for the companion's orbital motion biasing its Gaia proper motion in wide binaries), and comparing Gaia-based distances
+`apply_pm_overrides` substitutes hand-compiled literature proper motions from `independent_pm.csv`, each
+labelled by method (timing, VLBI or optical) so only measurements of the pulsar itself count as independent, and `add_orbital_pm_term`
+allows for the companion's orbital motion biasing its Gaia proper motion in wide binaries, on by default,
+using the snapshot's own orbital parameters), flagging astrometric hints of binarity (`add_binarity_flags`: RUWE,
+excess noise, Gaia non-single-star solutions), and comparing Gaia-based distances
 (`add_gaia_distance`) against DM-based distances (`add_dm_distance`, via the `pygedm` YMW16 model) and
-transverse velocities (`add_transverse_velocity`). A first full run against the ATNF catalogue has been
+transverse velocities (`add_transverse_velocity`). The Gaia data release is a parameter (`gaia_release=`, default DR3; see `GAIA_RELEASES`), and `release_output_paths()` gives each release its own results and checkpoint files, so a Gaia DR4 run can't overwrite DR3 results. Queries retry on transient archive errors and wait out the archive's HTTP 429 queue limit. A first full run against the ATNF catalogue has been
 completed and plotted (`galactic_projections.ipynb`), styled after and directly compared against
 [Jennings et al. (2018)](https://ui.adsabs.harvard.edu/abs/2018ApJ...864...26J/abstract)'s Gaia DR2 companion
 search (`DR2-jennings.pdf`, included in this repo); broadening that comparison and digging further into the
@@ -53,6 +60,23 @@ attribute 'simps'`, try installing it in a dedicated environment with
 `pip install "setuptools<81" "scipy<1.14" pygedm` (newer `setuptools`/`scipy`
 removed APIs `pygedm` still relies on). `add_dm_distance()` is the only
 function in this package that needs `pygedm`; everything else works without it.
+
+### Usage
+
+Fetch the current ATNF catalogue (needs the optional `psrqpy` package), which also
+saves a versioned snapshot such as `atnf_snapshot_v2.9.0.csv` so the run is reproducible
+and can be repeated where `psrqpy` isn't installed:
+```python
+from Binary_Pulsar_Distances import fetch_atnf_catalogue, matching_pipeline, release_output_paths
+
+fetch_atnf_catalogue(snapshot_dir=".")
+paths = release_output_paths("dr3")
+matching_pipeline("atnf_snapshot_v2.9.0.csv", paths["results"], checkpoint_file=paths["checkpoint"])
+```
+`matching_pipeline` also accepts an ATNF "long with errors" text export. A full run makes
+one Gaia query per pulsar (a few hours for ~200 pulsars; ATNF v2.9.0 gives ~340 including
+position-only pulsars, or ~210 with `require_proper_motion=True`); with a `checkpoint_file` it can
+be interrupted and resumed. For Gaia DR4, pass `release_output_paths("dr4")` and `gaia_release="dr4"`.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 

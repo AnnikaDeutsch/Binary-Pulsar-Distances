@@ -7,3 +7,6 @@ pandas
 # pygedm compiles a C extension (YMW16); if it fails to build, see CLAUDE.md
 pygedm
 pytest
+# Optional: live ATNF catalogue (fetch_atnf_catalogue). Don't install it in the
+# fragile pygedm env without checking it won't upgrade numpy/scipy/astropy (see CLAUDE.md).
+# psrqpy

@@ -1,5 +1,7 @@
 import os
+import re
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 
 import numpy as np
@@ -7,10 +9,12 @@ import pandas as pd
 import requests
 import astropy.units as u
 from astropy.coordinates import SkyCoord
+from dataclasses import dataclass
+
 from astropy.time import Time
 from astroquery.gaia import Gaia
 
-from .atnf import read_atnf_long_with_errors
+from .atnf import _add_galactic, read_atnf
 
 # astroquery/the Gaia TAP+ client has no configurable request timeout, so a
 # stalled server-side job or network black hole can hang a query forever.
@@ -20,6 +24,111 @@ from .atnf import read_atnf_long_with_errors
 # it's abandoned and the underlying connection will eventually time out on
 # its own -- but the calling loop is freed to retry or move on.
 _QUERY_EXECUTOR = ThreadPoolExecutor(max_workers=4)
+
+
+@dataclass(frozen=True)
+class GaiaRelease:
+    """What the pipeline needs to know about one Gaia data release.
+
+    Attributes:
+        name (str): Short name, used in output file names and the
+            ``gaia_release`` column (e.g. ``"dr3"``).
+        table (str): Gaia archive table to cone-search.
+        epoch_jyear (float or None): Astrometric reference epoch (Julian
+            year). Pulsar positions are propagated to this epoch before
+            searching, so a wrong value shifts every search position by
+            proper motion x epoch error. ``None`` means not yet confirmed.
+        baseline_yr (float or None): Length of the release's astrometric
+            observing window, in years (see :func:`add_orbital_pm_term`).
+            ``None`` means not yet confirmed.
+    """
+
+    name: str
+    table: str
+    epoch_jyear: float = None
+    baseline_yr: float = None
+
+
+# Only add or change a release's values from ESA's own documentation for
+# that release, never from memory.
+GAIA_RELEASES = {
+    # Reference epoch J2016.0; astrometry spans 2014-07-25 to 2017-05-28.
+    "dr3": GaiaRelease("dr3", "gaiadr3.gaia_source", epoch_jyear=2016.0, baseline_yr=2.84),
+    # DR4 (release 2026-12-02). Reference epoch J2017.5 and time span
+    # 2014-07-25 to 2020-01-20 (66 months) from ESA's DR4 content page,
+    # https://www.cosmos.esa.int/web/gaia/dr4 (checked 2026-12-01). That
+    # page doesn't give the archive schema, so the "gaiadr4." prefix is
+    # still a guess: confirm it against the live archive on release day.
+    "dr4": GaiaRelease("dr4", "gaiadr4.gaia_source", epoch_jyear=2017.5, baseline_yr=5.49),
+}
+
+DEFAULT_GAIA_RELEASE = "dr3"
+
+
+def get_gaia_release(release=DEFAULT_GAIA_RELEASE):
+    """Looks up a :class:`GaiaRelease`, refusing ones with unconfirmed values.
+
+    Args:
+        release (str or GaiaRelease): A key of ``GAIA_RELEASES`` (e.g.
+            ``"dr3"``) or a :class:`GaiaRelease` instance.
+
+    Returns:
+        GaiaRelease: The release.
+
+    Raises:
+        ValueError: If the name is unknown, or the release's reference epoch
+            or baseline hasn't been filled in yet.
+    """
+    if not isinstance(release, GaiaRelease):
+        if release not in GAIA_RELEASES:
+            raise ValueError(f"unknown Gaia release {release!r}; known: {sorted(GAIA_RELEASES)}")
+        release = GAIA_RELEASES[release]
+    missing = [field for field in ("epoch_jyear", "baseline_yr") if getattr(release, field) is None]
+    if missing:
+        raise ValueError(
+            f"Gaia release {release.name!r} has no confirmed {', '.join(missing)} yet; "
+            "fill them in GAIA_RELEASES from ESA's documentation for that release"
+        )
+    return release
+
+
+def release_output_paths(release=DEFAULT_GAIA_RELEASE, prefix="full_crossmatch"):
+    """Per-release file names for a full run, so releases can't overwrite each other.
+
+    Args:
+        release (str or GaiaRelease): See :func:`get_gaia_release`.
+        prefix (str, optional): Path prefix (may include a directory).
+
+    Returns:
+        dict: ``"results"`` -> ``<prefix>_<release>_results.csv`` and
+            ``"checkpoint"`` -> ``<prefix>_<release>_checkpoint.csv``, ready
+            to pass as :func:`matching_pipeline`'s ``output_file`` and
+            ``checkpoint_file``.
+    """
+    name = get_gaia_release(release).name
+    return {
+        "results": f"{prefix}_{name}_results.csv",
+        "checkpoint": f"{prefix}_{name}_checkpoint.csv",
+    }
+
+
+class GaiaRateLimitError(RuntimeError):
+    """The Gaia archive kept refusing queries for having too many queued jobs.
+
+    Not specific to any one pulsar, so :func:`get_matches` lets it stop the
+    run (progress is kept in the checkpoint) instead of marking pulsars as
+    failed one after another.
+    """
+
+
+# The Gaia archive allows anonymous users 50 queued jobs and answers HTTP
+# 429 beyond that. astroquery raises a bare requests HTTPError whose message
+# starts "Error 429", with no status code attached.
+_RATE_LIMIT_PATTERN = re.compile(r"\b429\b|too many requests|maximum number of jobs", re.IGNORECASE)
+
+
+def _is_rate_limited(exc):
+    return isinstance(exc, requests.exceptions.HTTPError) and bool(_RATE_LIMIT_PATTERN.search(str(exc)))
 
 
 def filter_position_uncertainty(df, max_arcsec=1.0):
@@ -82,25 +191,35 @@ def filter_has_proper_motion(df):
 
 
 def apply_pm_overrides(df, overrides_path=None):
-    """Replaces ATNF proper motions with hand-compiled radio ones.
+    """Replaces ATNF proper motions with hand-compiled literature ones.
 
     Some ATNF proper motions are optical measurements of the companion, not
     of the pulsar (see ``OPTICAL_PM_REFERENCES``), which makes Gaia
     proper-motion agreement circular. ``independent_pm.csv`` (bundled)
-    collects independent radio timing/VLBI proper motions from the
-    literature for those pulsars. Rows there with no values yet are a
-    to-do list and are ignored.
+    collects literature proper motions for those pulsars, each labelled
+    with how it was measured: ``timing`` or ``VLBI`` (measurements of the
+    pulsar, so independent of Gaia) or ``optical`` (another measurement of
+    the companion, kept on record but not independent). Rows with no values
+    are pulsars still lacking a literature PM and are ignored.
 
     Args:
-        df (pandas.DataFrame): Pulsar table from :func:`read_atnf_long_with_errors`.
+        df (pandas.DataFrame): Pulsar table from :func:`read_atnf_long_with_errors`
+            (or any table with the same ``jname`` and proper-motion columns,
+            such as :func:`get_matches` output).
         overrides_path (str, optional): CSV with columns ``jname``,
             ``pmra_masyr``, ``pmra_err_masyr``, ``pmdec_masyr``,
-            ``pmdec_err_masyr``, ``ref``. Defaults to the bundled
+            ``pmdec_err_masyr``, ``method``, ``ref``. Defaults to the bundled
             ``independent_pm.csv``.
 
     Returns:
         pandas.DataFrame: ``df`` with overridden proper motions, their
-            ``pmra_ref``/``pmdec_ref`` set to the override's ``ref``.
+            ``pmra_ref``/``pmdec_ref`` set to the override's ``ref``, and a
+            ``pm_method`` column (lower-case override method; NaN for rows
+            that kept their ATNF proper motion).
+
+    Raises:
+        ValueError: If a row with proper-motion values has a missing or
+            unrecognised ``method``.
     """
     if overrides_path is None:
         package_dir = os.path.dirname(os.path.abspath(__file__))
@@ -108,12 +227,24 @@ def apply_pm_overrides(df, overrides_path=None):
     pm_columns = ["pmra_masyr", "pmra_err_masyr", "pmdec_masyr", "pmdec_err_masyr"]
     overrides = pd.read_csv(overrides_path).dropna(subset=pm_columns + ["ref"]).set_index("jname")
 
+    methods = overrides["method"].astype("string").str.strip().str.lower()
+    bad = methods.isna() | ~methods.isin(PM_OVERRIDE_METHODS)
+    if bad.any():
+        raise ValueError(
+            f"independent PM overrides need a method in {sorted(PM_OVERRIDE_METHODS)}; "
+            f"check: {list(overrides.index[bad])}"
+        )
+
     df = df.copy()
+    if "pm_method" not in df.columns:
+        df["pm_method"] = np.nan
+    df["pm_method"] = df["pm_method"].astype(object)
     for jname, override in overrides.iterrows():
         mask = df["jname"] == jname
         for column in pm_columns:
             df.loc[mask, column] = override[column]
         df.loc[mask, ["pmra_ref", "pmdec_ref"]] = override["ref"]
+        df.loc[mask, "pm_method"] = str(methods[jname])
     return df
 
 
@@ -125,28 +256,193 @@ def _load_globular_cluster_names(gc_names_path=None):
         return {line.split()[0] for line in f if line.strip()}
 
 
-def filter_in_globular(df, gc_names=None):
+_GC_ASSOC_PATTERN = r"\bGC\b"
+
+
+def filter_in_globular(df, gc_names=None, use_assoc=True):
     """Remove pulsars known to live in a globular cluster.
 
     Globular clusters are crowded enough that a position/proper-motion
     cross-match against Gaia can't be trusted there.
 
+    A pulsar is removed if its JName is in ``gc_names`` *or* (when the table
+    has ATNF's ``assoc`` column, as snapshots from
+    :func:`~Binary_Pulsar_Distances.atnf.fetch_atnf_catalogue` do) its
+    association field says ``GC``. The static name list alone is
+    incomplete: against ATNF v2.9.0 it missed 19 cluster pulsars (47 Tuc
+    E/J/U/X, several in Terzan 5, M15 C, NGC 6752 A, ...), all of which
+    ATNF's ``ASSOC`` flags as ``GC``.
+
     Args:
         df (pandas.DataFrame): Pulsar table with a ``jname`` column.
         gc_names (set, optional): Set of globular-cluster pulsar JNames to
             exclude. Defaults to the bundled ``gc_pulsar_names.csv``.
+        use_assoc (bool, optional): Whether to also exclude pulsars whose
+            ``assoc`` column mentions ``GC``.
 
     Returns:
         pandas.DataFrame: The rows that pass the cut.
     """
     if gc_names is None:
         gc_names = _load_globular_cluster_names()
-    return df[~df["jname"].isin(gc_names)].reset_index(drop=True)
+    in_gc = df["jname"].isin(gc_names)
+    if use_assoc and "assoc" in df.columns:
+        in_gc = in_gc | df["assoc"].astype("string").str.contains(_GC_ASSOC_PATTERN, regex=True).fillna(False)
+    return df[~in_gc.astype(bool)].reset_index(drop=True)
 
 
-def _run_cone_search(coord, radius_arcsec):
-    job = Gaia.cone_search_async(coordinate=coord, radius=u.Quantity(radius_arcsec, u.arcsec))
+# Columns of known_optical_companions.csv that, when filled in, replace the
+# catalogue's own values for that pulsar (or supply them, for a pulsar the
+# catalogue doesn't have). raj/decj are sexagesimal strings and raj_err_s is
+# in seconds of time, as pulsar papers quote them.
+_KNOWN_COMPANION_NUMERIC = [
+    "pmra_masyr", "pmra_err_masyr", "pmdec_masyr", "pmdec_err_masyr",
+    "posepoch_mjd", "dm", "dm_err", "pb_d", "a1_lts", "ecc",
+]
+
+
+def load_known_companions(path=None):
+    """Reads the must-query list of pulsars with known optical companions.
+
+    Args:
+        path (str, optional): CSV with a required ``name`` column (JName or
+            BName) and optional columns that override or supply catalogue
+            values: ``raj`` / ``decj`` (sexagesimal), ``raj_err_s`` (seconds
+            of time), ``decj_err_arcsec``, ``pmra_masyr``, ``pmra_err_masyr``,
+            ``pmdec_masyr``, ``pmdec_err_masyr``, ``posepoch_mjd``, ``dm``,
+            ``dm_err``, ``pb_d``, ``a1_lts``, ``ecc``, ``binary_type``,
+            ``pm_method`` (``timing``/``VLBI``/``optical``, required with a
+            proper motion), ``ref``, ``gaia_dr3_source_id`` (the expected
+            companion, for checking recovery) and ``notes``. Defaults to the
+            bundled ``known_optical_companions.csv``.
+
+    Returns:
+        pandas.DataFrame: One row per pulsar, duplicates removed.
+    """
+    if path is None:
+        package_dir = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(package_dir, "known_optical_companions.csv")
+    known = pd.read_csv(path, dtype={"gaia_dr3_source_id": "string", "raj": "string", "decj": "string"})
+    known["name"] = known["name"].str.strip()
+    return known.drop_duplicates(subset="name").reset_index(drop=True)
+
+
+def add_known_companions(df, known=None, known_path=None):
+    """Marks must-query pulsars, filling in or adding their parameters.
+
+    Pulsars with an established optical companion must reach the Gaia query
+    whatever the pre-query cuts say (poor catalogue position, no proper
+    motion, catalogued as isolated, ...). This adds a ``forced_query``
+    column, True for each pulsar on the list; :func:`matching_pipeline`
+    unions those rows back in after the cuts. Values given in the list
+    replace the catalogue's (e.g. a better literature position); a pulsar
+    the catalogue doesn't have is appended, provided the list gives its
+    position and position epoch.
+
+    Args:
+        df (pandas.DataFrame): Pulsar table (e.g. from
+            :func:`~Binary_Pulsar_Distances.atnf.read_atnf`).
+        known (pandas.DataFrame, optional): Output of
+            :func:`load_known_companions`. Loaded from ``known_path`` (or
+            the bundled list) if not given.
+        known_path (str, optional): See :func:`load_known_companions`.
+
+    Returns:
+        pandas.DataFrame: ``df`` plus any appended pulsars, with added
+            ``forced_query``, ``in_input_catalogue``,
+            ``known_companion_ref`` and ``expected_gaia_dr3_source_id``
+            columns.
+
+    Raises:
+        ValueError: If a name matches more than one catalogue row, or a
+            proper motion is given without a valid ``pm_method``.
+    """
+    if known is None:
+        known = load_known_companions(known_path)
+    df = df.copy()
+    df["forced_query"] = False
+    df["in_input_catalogue"] = True
+    for column in ("known_companion_ref", "expected_gaia_dr3_source_id", "pm_method"):
+        if column not in df.columns:
+            df[column] = pd.Series(pd.NA, index=df.index, dtype=object)
+        df[column] = df[column].astype(object)
+
+    new_rows = []
+    for entry in known.itertuples(index=False):
+        entry = entry._asdict()
+        name = entry["name"]
+        values = {c: entry[c] for c in _KNOWN_COMPANION_NUMERIC if c in entry and pd.notna(entry[c])}
+
+        if pd.notna(entry.get("raj")) and pd.notna(entry.get("decj")):
+            coord = SkyCoord(entry["raj"], entry["decj"], unit=(u.hourangle, u.deg), frame="icrs")
+            values["raj_deg"] = coord.ra.deg
+            values["decj_deg"] = coord.dec.deg
+        if pd.notna(entry.get("raj_err_s")) and "decj_deg" in values:
+            values["raj_err_arcsec"] = entry["raj_err_s"] * 15.0 * np.cos(np.radians(values["decj_deg"]))
+        if pd.notna(entry.get("decj_err_arcsec")):
+            values["decj_err_arcsec"] = entry["decj_err_arcsec"]
+        if pd.notna(entry.get("binary_type")):
+            values["binary_type"] = entry["binary_type"]
+        if pd.notna(entry.get("pmra_masyr")) or pd.notna(entry.get("pmdec_masyr")):
+            method = str(entry.get("pm_method", "")).strip().lower()
+            if method not in PM_OVERRIDE_METHODS:
+                raise ValueError(
+                    f"{name}: a proper motion in the known-companions list needs pm_method "
+                    f"in {sorted(PM_OVERRIDE_METHODS)}"
+                )
+            values["pm_method"] = method
+            values["pmra_ref"] = values["pmdec_ref"] = entry.get("ref")
+        values["known_companion_ref"] = entry.get("ref")
+        values["expected_gaia_dr3_source_id"] = entry.get("gaia_dr3_source_id")
+
+        mask = df["jname"] == name
+        if "bname" in df.columns:
+            mask = mask | (df["bname"] == name)
+        if mask.sum() > 1:
+            raise ValueError(f"{name} matches more than one catalogue row: {list(df.loc[mask, 'jname'])}")
+        if mask.any():
+            for column, value in values.items():
+                if column not in df.columns:
+                    df[column] = pd.Series(pd.NA, index=df.index, dtype=object)
+                df.loc[mask, column] = value
+            df.loc[mask, "forced_query"] = True
+            continue
+
+        if not {"raj_deg", "decj_deg", "posepoch_mjd"} <= set(values):
+            warnings.warn(
+                f"{name} is on the known-companions list but not in the input catalogue, and the "
+                "list doesn't give its position (raj, decj) and posepoch_mjd; it can't be queried"
+            )
+            continue
+        row = {"jname": name, "forced_query": True, "in_input_catalogue": False, **values}
+        new_rows.append(row)
+
+    if new_rows:
+        added = _add_galactic(pd.DataFrame(new_rows))
+        df = pd.concat([df, added], ignore_index=True)
+    df["forced_query"] = df["forced_query"].astype(bool)
+    df["in_input_catalogue"] = df["in_input_catalogue"].astype(bool)
+    return df
+
+
+def _run_cone_search(coord, radius_arcsec, table_name=None):
+    job = Gaia.cone_search_async(
+        coordinate=coord, radius=u.Quantity(radius_arcsec, u.arcsec), table_name=table_name
+    )
     return job.get_results().to_pandas()
+
+
+def _add_offsets(gaia_matches, coord):
+    """Adds each Gaia source's offset from the search position, in arcsec."""
+    if "dist" in gaia_matches.columns:
+        # The archive's cone search gives the separation in degrees.
+        gaia_matches["offset_arcsec"] = gaia_matches["dist"] * 3600.0
+    elif {"ra", "dec"} <= set(gaia_matches.columns) and len(gaia_matches) > 0:
+        sources = SkyCoord(ra=gaia_matches["ra"].to_numpy() * u.deg, dec=gaia_matches["dec"].to_numpy() * u.deg)
+        gaia_matches["offset_arcsec"] = coord.separation(sources).arcsec
+    else:
+        gaia_matches["offset_arcsec"] = np.nan
+    return gaia_matches
 
 
 def psr_to_gaia(
@@ -160,17 +456,26 @@ def psr_to_gaia(
     max_retries=5,
     backoff_base_seconds=5.0,
     query_timeout_seconds=120.0,
+    gaia_release=DEFAULT_GAIA_RELEASE,
+    rate_limit_wait_seconds=300.0,
+    max_rate_limit_waits=12,
 ):
-    """Cone-searches Gaia DR3 for a possible companion to one pulsar.
+    """Cone-searches Gaia for a possible companion to one pulsar.
 
     Propagates the pulsar's position from its ATNF timing epoch to the Gaia
-    DR3 reference epoch (2016.0) using its proper motion, then searches for
-    Gaia sources within ``radius_arcsec`` of that propagated position.
+    release's reference epoch using its proper motion, then searches that
+    release's table for sources within ``radius_arcsec`` of the propagated
+    position.
 
     Transient failures (network errors, an HTTP error from the Gaia archive,
     or the query hanging past ``query_timeout_seconds``) are retried with
     exponential backoff, since a large batch of queries is likely to hit at
     least one such failure.
+
+    An HTTP 429 (too many queued jobs) is handled separately: it says the
+    archive is busy, not that this pulsar's query is bad, so it waits
+    ``rate_limit_wait_seconds`` (the queue took several minutes to drain
+    when this was seen on 2026-11-13) without using up ``max_retries``.
 
     Args:
         jname (str): Name of the pulsar being checked for matches.
@@ -187,15 +492,26 @@ def psr_to_gaia(
             attempt before treating it as failed and retrying. Needed because
             astroquery's Gaia client has no built-in request timeout, so a
             stalled server-side job would otherwise hang forever.
+        gaia_release (str or GaiaRelease, optional): Which Gaia release to
+            search (see ``GAIA_RELEASES``). Defaults to DR3.
+        rate_limit_wait_seconds (float, optional): How long to wait after an
+            HTTP 429 before trying again.
+        max_rate_limit_waits (int, optional): How many 429s in a row to wait
+            out before giving up with :class:`GaiaRateLimitError`.
 
     Returns:
-        pandas.DataFrame: Gaia DR3 sources found in the search (may be empty).
+        pandas.DataFrame: Gaia sources found in the search (may be empty),
+            with an added ``offset_arcsec`` column (separation from the
+            propagated pulsar position).
 
     Raises:
         requests.exceptions.RequestException: If every retry attempt fails.
         concurrent.futures.TimeoutError: If every retry attempt times out.
+        GaiaRateLimitError: If the archive is still rate-limiting after
+            ``max_rate_limit_waits`` waits.
     """
-    gaia_epoch = Time("2016.0", format="jyear").jyear
+    release = get_gaia_release(gaia_release)
+    gaia_epoch = release.epoch_jyear
     p_epoch = Time(posepoch_mjd, format="mjd").jyear
     year_diff = (gaia_epoch - p_epoch) * u.yr
 
@@ -206,14 +522,29 @@ def psr_to_gaia(
     new_dec = decj_deg * u.deg + pmdec_degyr * year_diff
 
     Gaia.ROW_LIMIT = 2000
-    Gaia.MAIN_GAIA_TABLE = "gaiadr3.gaia_source"
     coord = SkyCoord(ra=new_ra, dec=new_dec, frame="icrs")
 
-    for attempt in range(max_retries):
+    attempt = 0
+    rate_limit_waits = 0
+    while True:
         try:
-            future = _QUERY_EXECUTOR.submit(_run_cone_search, coord, radius_arcsec)
-            return future.result(timeout=query_timeout_seconds)
+            future = _QUERY_EXECUTOR.submit(_run_cone_search, coord, radius_arcsec, release.table)
+            return _add_offsets(future.result(timeout=query_timeout_seconds), coord)
         except (requests.exceptions.RequestException, FutureTimeoutError) as exc:
+            if _is_rate_limited(exc):
+                rate_limit_waits += 1
+                if rate_limit_waits > max_rate_limit_waits:
+                    raise GaiaRateLimitError(
+                        f"Gaia archive still rate-limiting after {max_rate_limit_waits} waits "
+                        f"of {rate_limit_wait_seconds:.0f}s (last: {exc})"
+                    ) from exc
+                print(
+                    f"Gaia archive rate-limited the query for {jname} (too many queued jobs, "
+                    f"wait {rate_limit_waits}/{max_rate_limit_waits}); waiting "
+                    f"{rate_limit_wait_seconds:.0f}s"
+                )
+                time.sleep(rate_limit_wait_seconds)
+                continue
             if attempt == max_retries - 1:
                 raise
             reason = "timed out" if isinstance(exc, FutureTimeoutError) else "failed"
@@ -223,6 +554,52 @@ def psr_to_gaia(
                 f"retrying in {wait_seconds:.0f}s"
             )
             time.sleep(wait_seconds)
+            attempt += 1
+
+
+def _check_checkpoint_release(checkpoint_file, release_name):
+    """Refuses to resume a checkpoint made against a different Gaia release.
+
+    The release is recorded in a ``<checkpoint_file>.release`` sidecar. A
+    checkpoint that has progress but no sidecar predates this check, so its
+    release can't be verified; write the sidecar by hand (one line, e.g.
+    ``dr3``) to resume it.
+    """
+    sidecar = f"{checkpoint_file}.release"
+    has_progress = os.path.exists(checkpoint_file) or os.path.exists(f"{checkpoint_file}.done")
+    if os.path.exists(sidecar):
+        with open(sidecar) as f:
+            recorded = f.read().strip()
+        if recorded != release_name:
+            raise ValueError(
+                f"checkpoint {checkpoint_file} is for Gaia {recorded}, not {release_name}; "
+                "use a different checkpoint_file (see release_output_paths())"
+            )
+    elif has_progress:
+        raise ValueError(
+            f"checkpoint {checkpoint_file} has progress but no {sidecar} saying which Gaia "
+            "release it was made against; if you know, write that release's name (e.g. 'dr3') "
+            "into it to resume"
+        )
+    else:
+        with open(sidecar, "w") as f:
+            f.write(release_name + "\n")
+
+
+def _check_output_release(output_file, release_name):
+    """Refuses to overwrite a results file from a different Gaia release."""
+    if not os.path.exists(output_file):
+        return
+    try:
+        existing = pd.read_csv(output_file, usecols=["gaia_release"])["gaia_release"].dropna().unique()
+    except (ValueError, pd.errors.EmptyDataError):
+        existing = []
+    if len(existing) == 0 or set(existing) != {release_name}:
+        found = ", ".join(map(str, existing)) or "an unknown release"
+        raise ValueError(
+            f"{output_file} already holds results from {found}; refusing to overwrite it with "
+            f"{release_name} results. Use a different output_file (see release_output_paths())"
+        )
 
 
 def get_matches(
@@ -232,8 +609,36 @@ def get_matches(
     backoff_base_seconds=5.0,
     query_timeout_seconds=120.0,
     checkpoint_file=None,
+    gaia_release=DEFAULT_GAIA_RELEASE,
+    rate_limit_wait_seconds=300.0,
+    max_rate_limit_waits=12,
+    no_pm_assumed_masyr=30.0,
+    expand_radii_arcsec=(3.0, 10.0, 30.0),
+    expand_column="forced_query",
 ):
-    """Cross-matches each pulsar in ``df`` against Gaia DR3.
+    """Cross-matches each pulsar in ``df`` against a Gaia release.
+
+    **Position-only mode.** A pulsar with no measured proper motion can't be
+    propagated to the Gaia epoch, so it's searched at its catalogue
+    position, with the radius widened by ``no_pm_assumed_masyr`` times the
+    time between its position epoch and the Gaia epoch (to allow for the
+    unknown motion). Its matches get ``position_only=True``; there's no
+    pulsar proper motion to confirm them with.
+
+    **Expanding search radius.** For pulsars whose ``expand_column`` is True
+    (by default the must-query list, see :func:`add_known_companions`), a
+    search that finds nothing is repeated at each larger radius in
+    ``expand_radii_arcsec`` until something is found. It stops at the first
+    radius with any source, so a chance source close in can hide the real
+    companion further out; check ``offset_arcsec`` against the literature.
+    Every match row records its ``search_radius_arcsec`` and
+    ``offset_arcsec``, and each pulsar's closest source gives its
+    ``nearest_offset_arcsec``, so far-off matches are visible rather than
+    silent.
+
+    If the archive keeps rate-limiting (:class:`GaiaRateLimitError`), the
+    run stops rather than marking every remaining pulsar as failed; with a
+    ``checkpoint_file`` it can be resumed later.
 
     A pulsar whose query still fails after exhausting retries (e.g. because
     of some data problem specific to that pulsar, or a server-side hang) is
@@ -255,19 +660,40 @@ def get_matches(
             previous run), pulsars already recorded there (successful or
             permanently failed) are skipped rather than re-queried, so an
             interrupted run can be resumed by calling this again with the
-            same path.
+            same path. The Gaia release is recorded alongside it, and
+            resuming against a different release is refused.
+        gaia_release (str or GaiaRelease, optional): See :func:`psr_to_gaia`.
+        rate_limit_wait_seconds (float, optional): See :func:`psr_to_gaia`.
+        max_rate_limit_waits (int, optional): See :func:`psr_to_gaia`.
+        no_pm_assumed_masyr (float, optional): Proper motion assumed when
+            widening the search radius for a pulsar with none measured, in
+            mas/yr (30 mas/yr is ~140 km/s at 1 kpc).
+        expand_radii_arcsec (sequence of float, optional): Larger radii to
+            try, in order, when a search finds nothing. Empty to disable.
+        expand_column (str, optional): Boolean column of ``df`` choosing
+            which pulsars get the expanding search. Pulsars are skipped if
+            ``df`` has no such column.
 
     Returns:
         pandas.DataFrame: One row per (pulsar, Gaia candidate) pair, with all
-            of the pulsar's own columns carried through alongside Gaia's.
-            Empty if no pulsar had any candidates.
+            of the pulsar's own columns carried through alongside Gaia's,
+            plus ``gaia_release``, ``position_only``,
+            ``search_radius_arcsec``, ``offset_arcsec`` and
+            ``nearest_offset_arcsec`` columns. Empty if no pulsar had any
+            candidates.
+
+    Raises:
+        GaiaRateLimitError: See above.
+        ValueError: If ``checkpoint_file`` belongs to another Gaia release.
     """
+    release = get_gaia_release(gaia_release)
     done_log = f"{checkpoint_file}.done" if checkpoint_file else None
     failed_log = f"{checkpoint_file}.failed" if checkpoint_file else None
     processed = set()
     frames = []
 
     if checkpoint_file is not None:
+        _check_checkpoint_release(checkpoint_file, release.name)
         if os.path.exists(done_log):
             with open(done_log) as f:
                 processed = {line.strip() for line in f if line.strip()}
@@ -282,19 +708,44 @@ def get_matches(
         if jname in processed:
             continue
 
+        pmra, pmdec = pulsar_attrs["pmra_masyr"], pulsar_attrs["pmdec_masyr"]
+        posepoch_mjd = pulsar_attrs["posepoch_mjd"]
+        position_only = pd.isna(pmra) or pd.isna(pmdec)
+        radius = radius_arcsec
+        if position_only:
+            # Search at the catalogue position (zero motion), widened by the
+            # distance an assumed proper motion could carry it to the Gaia
+            # epoch. With no position epoch either, allow 30 years.
+            if pd.isna(posepoch_mjd):
+                gap_yr = 30.0
+                posepoch_mjd = Time(release.epoch_jyear, format="jyear").mjd
+            else:
+                gap_yr = abs(release.epoch_jyear - Time(posepoch_mjd, format="mjd").jyear)
+            pmra = pmdec = 0.0
+            radius = radius_arcsec + no_pm_assumed_masyr * gap_yr / 1000.0
+        radii = [radius]
+        if bool(pulsar_attrs.get(expand_column, False)) and expand_radii_arcsec:
+            radii += [r for r in expand_radii_arcsec if r > radius]
+
         try:
-            gaia_matches = psr_to_gaia(
-                jname,
-                pulsar_attrs["raj_deg"],
-                pulsar_attrs["decj_deg"],
-                pulsar_attrs["pmra_masyr"],
-                pulsar_attrs["pmdec_masyr"],
-                pulsar_attrs["posepoch_mjd"],
-                radius_arcsec=radius_arcsec,
-                max_retries=max_retries,
-                backoff_base_seconds=backoff_base_seconds,
-                query_timeout_seconds=query_timeout_seconds,
-            )
+            for radius in radii:
+                gaia_matches = psr_to_gaia(
+                    jname,
+                    pulsar_attrs["raj_deg"],
+                    pulsar_attrs["decj_deg"],
+                    pmra,
+                    pmdec,
+                    posepoch_mjd,
+                    radius_arcsec=radius,
+                    max_retries=max_retries,
+                    backoff_base_seconds=backoff_base_seconds,
+                    query_timeout_seconds=query_timeout_seconds,
+                    gaia_release=release,
+                    rate_limit_wait_seconds=rate_limit_wait_seconds,
+                    max_rate_limit_waits=max_rate_limit_waits,
+                )
+                if len(gaia_matches) > 0:
+                    break
         except (requests.exceptions.RequestException, FutureTimeoutError) as exc:
             print(f"Giving up on {jname} after {max_retries} attempts ({exc}); skipping")
             processed.add(jname)
@@ -308,6 +759,12 @@ def get_matches(
         if len(gaia_matches) > 0:
             for key, value in pulsar_attrs.items():
                 gaia_matches[key] = value
+            gaia_matches["gaia_release"] = release.name
+            gaia_matches["position_only"] = position_only
+            gaia_matches["search_radius_arcsec"] = radius
+            if "offset_arcsec" not in gaia_matches.columns:
+                gaia_matches["offset_arcsec"] = np.nan
+            gaia_matches["nearest_offset_arcsec"] = gaia_matches["offset_arcsec"].min()
             frames.append(gaia_matches)
 
         processed.add(jname)
@@ -322,8 +779,8 @@ def get_matches(
     return pd.concat(frames, ignore_index=True).drop_duplicates()
 
 
-# Gaia DR3's astrometry spans 2014-07-25 to 2017-05-28 (34 months).
-GAIA_DR3_BASELINE_YR = 2.84
+# Kept for backward compatibility; see GAIA_RELEASES.
+GAIA_DR3_BASELINE_YR = GAIA_RELEASES["dr3"].baseline_yr
 
 _LIGHT_SECONDS_PER_AU = 499.005
 
@@ -365,6 +822,63 @@ def fetch_atnf_binary_params(jnames):
             "companion_mass_incl_deg": np.where(use_median, 60.0, 90.0),
         }
     )
+
+
+# GM_sun / c^3, in seconds.
+_T_SUN_S = 4.925490947e-6
+
+
+def _companion_mass(pb_days, a1_lts, pulsar_mass_msun=1.35, incl_deg=60.0):
+    """Companion mass from the mass function, for an assumed pulsar mass and inclination.
+
+    Solves ``f = (M_c sin i)^3 / (M_p + M_c)^2`` by bisection (the left side
+    increases with ``M_c``). With ATNF's own assumptions (1.35 Msun, 60 deg)
+    this is ATNF's MEDMASS.
+    """
+    pb_s = np.asarray(pb_days, dtype=float) * 86400.0
+    a1 = np.asarray(a1_lts, dtype=float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mass_function = 4.0 * np.pi**2 * a1**3 / (_T_SUN_S * pb_s**2)
+    sin_i = np.sin(np.radians(incl_deg))
+    lo = np.zeros_like(mass_function)
+    hi = np.full_like(mass_function, 1.0e4)
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        too_small = (mid * sin_i) ** 3 / (pulsar_mass_msun + mid) ** 2 < mass_function
+        lo = np.where(too_small, mid, lo)
+        hi = np.where(too_small, hi, mid)
+    valid = np.isfinite(mass_function) & (mass_function > 0)
+    return np.where(valid, 0.5 * (lo + hi), np.nan)
+
+
+def add_binary_params(matches_df, pulsar_mass_msun=1.35):
+    """Adds :func:`add_orbital_pm_term`'s inputs from the catalogue's own orbital columns.
+
+    An offline alternative to :func:`fetch_atnf_binary_params` for tables
+    that already carry ``pb_d``, ``a1_lts`` and ``ecc`` (ATNF snapshots from
+    :func:`~Binary_Pulsar_Distances.atnf.fetch_atnf_catalogue`, and pulsars
+    added from the known-companions list), so it needs neither ``psrqpy``
+    nor a live ATNF query, and uses the same ATNF version as the rest of
+    the run. The companion mass is ATNF's median mass (pulsar mass 1.35
+    Msun, i = 60 deg), computed from the mass function.
+
+    Args:
+        matches_df (pandas.DataFrame): Table with ``pb_d``, ``a1_lts`` and
+            (optionally) ``ecc`` columns.
+        pulsar_mass_msun (float, optional): Assumed pulsar mass.
+
+    Returns:
+        pandas.DataFrame: ``matches_df`` with ``pb_days``,
+            ``companion_mass_msun`` and ``companion_mass_incl_deg`` added.
+    """
+    df = matches_df.copy()
+    df["pb_days"] = pd.to_numeric(df["pb_d"], errors="coerce")
+    df["a1_lts"] = pd.to_numeric(df["a1_lts"], errors="coerce")
+    df["companion_mass_msun"] = _companion_mass(df["pb_days"], df["a1_lts"], pulsar_mass_msun)
+    df["companion_mass_incl_deg"] = 60.0
+    if "ecc" not in df.columns:
+        df["ecc"] = 0.0
+    return df
 
 
 def add_orbital_pm_term(matches_df, gaia_baseline_yr=GAIA_DR3_BASELINE_YR, pulsar_mass_msun=1.35):
@@ -424,7 +938,7 @@ def add_orbital_pm_term(matches_df, gaia_baseline_yr=GAIA_DR3_BASELINE_YR, pulsa
     alpha_c_mas = a_c_au * near_parallax_mas
 
     pb_yr = df["pb_days"] / 365.25
-    ecc = df["ecc"].clip(upper=0.999)
+    ecc = pd.to_numeric(df["ecc"], errors="coerce").fillna(0.0).clip(upper=0.999)
     peak_speed = 2.0 * np.pi * alpha_c_mas / pb_yr * np.sqrt((1.0 + ecc) / (1.0 - ecc))
     window_bound = 3.0 * alpha_c_mas / gaia_baseline_yr
     periodic_bound = 18.0 * alpha_c_mas * pb_yr / gaia_baseline_yr**2
@@ -441,14 +955,28 @@ def add_orbital_pm_term(matches_df, gaia_baseline_yr=GAIA_DR3_BASELINE_YR, pulsa
 # so agreement can't independently confirm the pulsar-companion association.
 # Found by auditing every PM reference among the 139 pulsars queried in the
 # 2026-09 full run (titles checked via psrqpy.utils.get_references()).
+# How a hand-compiled override in independent_pm.csv was measured, and
+# whether that makes it a measurement of the pulsar itself (independent of
+# Gaia) or of the optical companion.
+PM_OVERRIDE_METHODS = {"timing": "pulsar", "vlbi": "pulsar", "optical": "optical"}
+
 OPTICAL_PM_REFERENCES = frozenset({
     "jkc+18",  # Jennings et al. 2018: Gaia DR2 binary pulsar companions
     "gaia18",  # Gaia Collaboration 2018: Gaia DR2
     "qyb+15",  # Qi et al. 2015: APOP optical photographic-plate proper motions
+    # Added 2026-11-19 from an audit of every PM ref code in the live ATNF
+    # catalogue (v2.8.1, 145 codes). Each was confirmed by its ATNF PM
+    # matching a Gaia DR3 source's PM to the quoted precision.
+    "gbv+21",  # Gaia Collaboration 2021: Gaia EDR3 (e.g. J2108+4516)
+    "vb21",  # Vasiliev & Baumgardt 2021: Gaia EDR3 globular-cluster mean PMs
+    "dbc+24",  # Dodge et al. 2024: TRAPUM redback J1910-5320 (Gaia DR3 PM)
+    "vbj+24",  # van der Wateren et al. 2024: J0210+5845's B6 V companion (Gaia DR3 PM)
 })
 
 
-def _pm_provenance(pmra_ref, pmdec_ref, optical_refs):
+def _pm_provenance(pmra_ref, pmdec_ref, optical_refs, method=None):
+    if isinstance(method, str):
+        return PM_OVERRIDE_METHODS[method]
     refs = {pmra_ref, pmdec_ref}
     if refs & optical_refs:
         return "optical"
@@ -474,7 +1002,9 @@ def confirm_proper_motion(
     timing/VLBI proper motion, ``"optical"``, or ``"unknown"`` when ATNF
     gives no reference or the reference columns are missing) and a
     ``pm_match_independent`` flag that only counts agreement with a
-    ``"pulsar"`` proper motion. ``pm_match`` itself is unchanged.
+    ``"pulsar"`` proper motion. ``pm_match`` itself is unchanged. Rows
+    overridden by :func:`apply_pm_overrides` take their provenance from its
+    ``pm_method`` column instead of the reference code.
 
     Two optional terms are added in quadrature to the combined uncertainty,
     on each axis: ``gaia_pm_systematic_masyr`` (a floor for Gaia proper-
@@ -499,8 +1029,9 @@ def confirm_proper_motion(
     Returns:
         pandas.DataFrame: ``matches_df`` with added ``pm_sigma_ra``,
             ``pm_sigma_dec``, ``pm_sigma_ra_formal``,
-            ``pm_sigma_dec_formal``, ``pm_provenance``, and boolean
-            ``pm_match`` and ``pm_match_independent`` columns.
+            ``pm_sigma_dec_formal``, ``pm_provenance`` (``"none"`` when the
+            pulsar has no proper motion, e.g. a position-only match), and
+            boolean ``pm_match`` and ``pm_match_independent`` columns.
     """
     df = matches_df.copy()
 
@@ -519,21 +1050,66 @@ def confirm_proper_motion(
     df["pm_match"] = (df["pm_sigma_ra"] < n_sigma) & (df["pm_sigma_dec"] < n_sigma)
 
     if {"pmra_ref", "pmdec_ref"} <= set(df.columns):
+        methods = df["pm_method"] if "pm_method" in df.columns else [None] * len(df)
         df["pm_provenance"] = [
-            _pm_provenance(ra_ref, dec_ref, optical_pm_refs)
-            for ra_ref, dec_ref in zip(df["pmra_ref"], df["pmdec_ref"])
+            _pm_provenance(ra_ref, dec_ref, optical_pm_refs, method)
+            for ra_ref, dec_ref, method in zip(df["pmra_ref"], df["pmdec_ref"], methods)
         ]
     else:
         df["pm_provenance"] = "unknown"
+    no_pulsar_pm = df["pmra_masyr"].isna() | df["pmdec_masyr"].isna()
+    df.loc[no_pulsar_pm, "pm_provenance"] = "none"
     df["pm_match_independent"] = df["pm_match"] & (df["pm_provenance"] == "pulsar")
+    return df
+
+
+def add_binarity_flags(matches_df, ruwe_threshold=1.4, excess_noise_sig_threshold=2.0):
+    """Flags Gaia sources whose astrometry hints at orbital motion.
+
+    A real companion *should* often show its orbit in Gaia's astrometry, so
+    these are flags for follow-up (e.g. DR4 epoch astrometry or a Gaia
+    non-single-star solution), never cuts. Gaia's columns are kept as they
+    are; DR4's ``astrometry_origin`` (which pipeline a ``gaia_source``
+    row's astrometry came from, possibly a binary model) is carried through
+    automatically, since the cone search keeps every column.
+
+    Args:
+        matches_df (pandas.DataFrame): Output of :func:`get_matches`.
+        ruwe_threshold (float, optional): RUWE above this is flagged (1.4
+            is Gaia's usual threshold for a poor single-star fit).
+        excess_noise_sig_threshold (float, optional): Significance of the
+            astrometric excess noise above which it's flagged (Gaia
+            documents > 2 as significant).
+
+    Returns:
+        pandas.DataFrame: ``matches_df`` with nullable boolean
+            ``high_ruwe``, ``significant_excess_noise``,
+            ``gaia_non_single_star`` (``non_single_star > 0``) and
+            ``binarity_hint`` (any of them) columns. A flag is NA when its
+            Gaia column is missing or empty.
+    """
+    df = matches_df.copy()
+
+    def flag(column, test):
+        if column not in df.columns:
+            return pd.Series(pd.NA, index=df.index, dtype="boolean")
+        values = pd.to_numeric(df[column], errors="coerce")
+        return test(values).astype("boolean").mask(values.isna())
+
+    df["high_ruwe"] = flag("ruwe", lambda v: v > ruwe_threshold)
+    df["significant_excess_noise"] = flag(
+        "astrometric_excess_noise_sig", lambda v: v > excess_noise_sig_threshold
+    )
+    df["gaia_non_single_star"] = flag("non_single_star", lambda v: v > 0)
+    df["binarity_hint"] = df["high_ruwe"] | df["significant_excess_noise"] | df["gaia_non_single_star"]
     return df
 
 
 def add_gaia_distance(matches_df, min_parallax_significance=3.0):
     """Adds a Gaia-based distance estimate to each match.
 
-    Uses the inverse of the Gaia parallax as the primary distance. Gaia
-    DR3's own ``distance_gspphot`` is only a backup, used when the parallax
+    Uses the inverse of the Gaia parallax as the primary distance. Gaia's
+    own ``distance_gspphot`` (DR3) is only a backup, used when the parallax
     is missing or non-positive (so it can't be inverted) and a GSP-Phot
     distance exists.
 
@@ -729,19 +1305,42 @@ def matching_pipeline(
     checkpoint_file=None,
     apply_independent_pm=True,
     pm_overrides_file=None,
-    include_orbital_pm=False,
-    gaia_baseline_yr=GAIA_DR3_BASELINE_YR,
+    include_orbital_pm=True,
+    gaia_baseline_yr=None,
     gaia_pm_systematic_masyr=0.0,
+    gaia_release=DEFAULT_GAIA_RELEASE,
+    rate_limit_wait_seconds=300.0,
+    max_rate_limit_waits=12,
+    require_proper_motion=False,
+    force_known_companions=True,
+    known_companions_file=None,
+    no_pm_assumed_masyr=30.0,
+    expand_radii_arcsec=(3.0, 10.0, 30.0),
 ):
     """Runs the full ATNF-to-Gaia cross-match pipeline end to end.
 
-    Reads an ATNF "long with errors" export, filters to pulsars with a
+    Reads ATNF data (a saved snapshot or a text export), filters to pulsars with a
     confident position that are in a binary and not in a globular cluster,
-    cross-matches the survivors against Gaia DR3, confirms candidates by
-    proper-motion agreement, and adds Gaia- and DM-based distance estimates.
+    adds back every pulsar on the must-query list of known optical
+    companions (:func:`add_known_companions`) whatever the cuts said,
+    cross-matches them against a Gaia release (DR3 by default),
+    checks candidates for proper-motion agreement, flags astrometric hints
+    of binarity, and adds Gaia- and DM-based distance estimates.
+
+    The pipeline favours completeness over purity: pulsars without a
+    proper motion are still queried, position-only (see
+    :func:`get_matches`), and ``pm_match`` is a quality flag on each
+    candidate, not a cut.
+
+    For a full run, take ``output_file`` and ``checkpoint_file`` from
+    :func:`release_output_paths` so each Gaia release gets its own files.
+    An existing ``output_file`` holding another release's results (or of
+    unknown release) is never overwritten.
 
     Args:
-        input_file (str): Path to the ATNF "long with errors" text export.
+        input_file (str): Path to an ATNF snapshot saved by
+            :func:`~Binary_Pulsar_Distances.atnf.fetch_atnf_catalogue`
+            (recommended) or an ATNF "long with errors" text export.
         output_file (str): Path to write the final matches CSV to.
         max_pos_err_arcsec (float, optional): See :func:`filter_position_uncertainty`.
         radius_arcsec (float, optional): See :func:`get_matches`.
@@ -763,21 +1362,49 @@ def matching_pipeline(
         pm_overrides_file (str, optional): See :func:`apply_pm_overrides`.
         include_orbital_pm (bool, optional): Whether to loosen the proper-
             motion test by each companion's possible orbital-motion bias
-            (:func:`fetch_atnf_binary_params` + :func:`add_orbital_pm_term`).
-            Requires ``psrqpy`` and a live ATNF query.
+            (:func:`add_orbital_pm_term`). Orbits come from the input's own
+            ``pb_d``/``a1_lts``/``ecc`` columns (:func:`add_binary_params`)
+            when it has them, as ATNF snapshots do; otherwise from a live
+            ATNF query (:func:`fetch_atnf_binary_params`, needs ``psrqpy``),
+            skipped with a warning if ``psrqpy`` isn't installed.
         gaia_baseline_yr (float, optional): See :func:`add_orbital_pm_term`.
+            Defaults to the Gaia release's own baseline.
         gaia_pm_systematic_masyr (float, optional): See :func:`confirm_proper_motion`.
+        gaia_release (str or GaiaRelease, optional): See :func:`psr_to_gaia`.
+        rate_limit_wait_seconds (float, optional): See :func:`psr_to_gaia`.
+        max_rate_limit_waits (int, optional): See :func:`psr_to_gaia`.
+        require_proper_motion (bool, optional): Whether to drop pulsars
+            without a measured proper motion before querying
+            (:func:`filter_has_proper_motion`) instead of searching them
+            position-only. Must-query pulsars are queried either way.
+        force_known_companions (bool, optional): Whether to query every
+            pulsar on the known-companions list regardless of the cuts.
+        known_companions_file (str, optional): See :func:`load_known_companions`.
+        no_pm_assumed_masyr (float, optional): See :func:`get_matches`.
+        expand_radii_arcsec (sequence of float, optional): See
+            :func:`get_matches`. Applies to must-query pulsars.
 
     Returns:
         pandas.DataFrame: The final matches table (also written to ``output_file``).
     """
-    df = read_atnf_long_with_errors(input_file)
+    release = get_gaia_release(gaia_release)
+    if gaia_baseline_yr is None:
+        gaia_baseline_yr = release.baseline_yr
+    _check_output_release(output_file, release.name)
+
+    catalogue = read_atnf(input_file)
     if apply_independent_pm:
-        df = apply_pm_overrides(df, overrides_path=pm_overrides_file)
-    df = filter_position_uncertainty(df, max_arcsec=max_pos_err_arcsec)
+        catalogue = apply_pm_overrides(catalogue, overrides_path=pm_overrides_file)
+    if force_known_companions:
+        catalogue = add_known_companions(catalogue, known_path=known_companions_file)
+    df = filter_position_uncertainty(catalogue, max_arcsec=max_pos_err_arcsec)
     df = filter_binary(df)
-    df = filter_has_proper_motion(df)
+    if require_proper_motion:
+        df = filter_has_proper_motion(df)
     df = filter_in_globular(df, gc_names=gc_names)
+    if force_known_companions:
+        forced = catalogue[catalogue["forced_query"] & ~catalogue["jname"].isin(df["jname"])]
+        df = pd.concat([df, forced], ignore_index=True)
 
     matches = get_matches(
         df,
@@ -786,14 +1413,32 @@ def matching_pipeline(
         backoff_base_seconds=backoff_base_seconds,
         query_timeout_seconds=query_timeout_seconds,
         checkpoint_file=checkpoint_file,
+        gaia_release=release,
+        rate_limit_wait_seconds=rate_limit_wait_seconds,
+        max_rate_limit_waits=max_rate_limit_waits,
+        no_pm_assumed_masyr=no_pm_assumed_masyr,
+        expand_radii_arcsec=expand_radii_arcsec,
     )
     if len(matches) > 0:
         if include_orbital_pm:
-            matches = matches.merge(fetch_atnf_binary_params(matches["jname"]), on="jname", how="left")
-            matches = add_orbital_pm_term(matches, gaia_baseline_yr=gaia_baseline_yr)
+            if {"pb_d", "a1_lts"} <= set(matches.columns):
+                matches = add_binary_params(matches)
+                matches = add_orbital_pm_term(matches, gaia_baseline_yr=gaia_baseline_yr)
+            else:
+                try:
+                    params = fetch_atnf_binary_params(matches["jname"])
+                except ImportError:
+                    warnings.warn(
+                        "include_orbital_pm: the input has no orbital columns (use an ATNF "
+                        "snapshot) and psrqpy isn't installed; skipping the orbital-motion term"
+                    )
+                else:
+                    matches = matches.merge(params, on="jname", how="left")
+                    matches = add_orbital_pm_term(matches, gaia_baseline_yr=gaia_baseline_yr)
         matches = confirm_proper_motion(
             matches, n_sigma=n_sigma, gaia_pm_systematic_masyr=gaia_pm_systematic_masyr
         )
+        matches = add_binarity_flags(matches)
         matches = add_gaia_distance(matches, min_parallax_significance=min_parallax_significance)
         if include_dm_distance:
             matches = add_dm_distance(matches)

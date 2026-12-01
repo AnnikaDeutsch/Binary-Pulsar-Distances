@@ -8,10 +8,21 @@ import pandas as pd
 import pytest
 import requests
 from astropy.table import Table
+from astropy.time import Time
 
 import Binary_Pulsar_Distances.eliminating as eliminating_module
-from Binary_Pulsar_Distances.atnf import read_atnf_long_with_errors
+from Binary_Pulsar_Distances.atnf import (
+    SNAPSHOT_COLUMNS,
+    _psrqpy_to_schema,
+    fetch_atnf_catalogue,
+    read_atnf,
+    read_atnf_long_with_errors,
+    read_atnf_snapshot,
+)
 from Binary_Pulsar_Distances.eliminating import (
+    add_binarity_flags,
+    add_binary_params,
+    add_known_companions,
     add_dm_distance,
     add_gaia_distance,
     add_orbital_pm_term,
@@ -22,9 +33,14 @@ from Binary_Pulsar_Distances.eliminating import (
     filter_has_proper_motion,
     filter_in_globular,
     filter_position_uncertainty,
+    GaiaRateLimitError,
+    GaiaRelease,
+    get_gaia_release,
     get_matches,
+    load_known_companions,
     matching_pipeline,
     psr_to_gaia,
+    release_output_paths,
 )
 
 FIXTURES = Path(__file__).resolve().parent / "Binary_Pulsar_Distances" / "text_files_test"
@@ -76,6 +92,95 @@ class TestReadAtnfLongWithErrors:
         raj_err_time_s = 7.0e-06
         expected_arcsec = raj_err_time_s * 15.0 * np.cos(np.radians(row["decj_deg"]))
         assert row["raj_err_arcsec"] == pytest.approx(expected_arcsec)
+
+
+class TestPsrqpyAtnf:
+
+    @staticmethod
+    def _psrqpy_like_table():
+        """Shaped like psrqpy's QueryATNF(...).table.to_pandas(), with real
+        values from ATNF v2.8.1 (checked 2026-11-19)."""
+        return pd.DataFrame(
+            {
+                "JNAME": ["J1738+0333", "J1812-20", "J2108+4516"],
+                "BNAME": [np.nan, np.nan, np.nan],
+                "RAJD": [264.72486, 273.152417, 317.097263],
+                "RAJ_ERR": [6e-06, 0.05, 1.5e-05],
+                "RAJ_REF": ["abb+23", "ccb+20", "gbv+21"],
+                "DECJD": [3.553019, -20.968333, 45.273602],
+                "DECJ_ERR": [3e-05, 300.0, 0.0],
+                "PMRA": [7.037, np.nan, -4.291],
+                "PMRA_ERR": [0.005, np.nan, 0.015],
+                "PMRA_REF": ["fwe+12", np.nan, "gbv+21"],
+                "PMDEC": [5.073, np.nan, -4.912],
+                "PMDEC_ERR": [0.012, np.nan, 0.015],
+                "PMDEC_REF": ["fwe+12", np.nan, "gbv+21"],
+                "POSEPOCH": [54600.0, np.nan, 59000.0],
+                "PEPOCH": [54600.0, 57615.0, 59000.0],
+                "DM": [33.77312, 245.0, 83.54],
+                "DM_ERR": [4e-05, np.nan, np.nan],
+                "BINARY": ["ELL1", np.nan, "DD"],
+                "PB": [0.354791, np.nan, 269.435003],
+                "BINCOMP": ["He", np.nan, "MS"],
+                "ASSOC": ["OPT", np.nan, np.nan],
+            }
+        )
+
+    def test_converts_to_pipeline_schema(self):
+        """
+        Found 2026-11-18/19: the text export rounded J1738+0333's tiny RA
+        error to a bare 0 (parsed as NaN, so the position cut dropped it),
+        and gave J1812-20's arcminute-precision Dec error as 0.5 "arcsec".
+        psrqpy reads errors in units of the last quoted digit, so both come
+        out right. An error that is exactly 0 is still treated as unknown.
+        """
+        df = _psrqpy_to_schema(self._psrqpy_like_table(), "2.8.1")
+        assert list(df.columns) == SNAPSHOT_COLUMNS
+        by_name = df.set_index("jname")
+
+        j1738 = by_name.loc["J1738+0333"]
+        assert j1738["raj_err_arcsec"] == pytest.approx(6e-06 * 15 * np.cos(np.radians(3.553019)))
+        assert j1738["pmra_ref"] == "fwe+12"
+        assert j1738["assoc"] == "OPT"
+
+        j1812 = by_name.loc["J1812-20"]
+        assert j1812["decj_err_arcsec"] == pytest.approx(300.0)
+        assert j1812["binary_type"] == "*"
+        assert j1812["pmra_ref"] == "*"
+        assert j1812["posepoch_mjd"] == pytest.approx(57615.0)  # falls back to PEPOCH
+
+        j2108 = by_name.loc["J2108+4516"]
+        assert np.isnan(j2108["decj_err_arcsec"])  # exactly 0 -> unknown
+        assert j2108["pb_d"] == pytest.approx(269.435003)
+        assert j2108["bincomp"] == "MS"
+        assert (df["atnf_version"] == "2.8.1").all()
+
+    def test_snapshot_round_trip_and_read_atnf_dispatch(self, tmp_path):
+        df = _psrqpy_to_schema(self._psrqpy_like_table(), "2.8.1")
+        path = tmp_path / "atnf_snapshot_v2.8.1.csv"
+        df.to_csv(path, index=False)
+
+        back = read_atnf(path)
+        pd.testing.assert_frame_equal(back, read_atnf_snapshot(path))
+        pd.testing.assert_frame_equal(back, df, check_dtype=False)
+
+        export = read_atnf(FIXTURES / "e2_input.csv")
+        pd.testing.assert_frame_equal(export, read_atnf_long_with_errors(FIXTURES / "e2_input.csv"))
+
+    def test_snapshot_works_with_filters(self, tmp_path):
+        df = _psrqpy_to_schema(self._psrqpy_like_table(), "2.8.1")
+        assert list(filter_binary(df)["jname"]) == ["J1738+0333", "J2108+4516"]
+        assert list(filter_has_proper_motion(df)["jname"]) == ["J1738+0333", "J2108+4516"]
+
+    def test_live_fetch(self, tmp_path):
+        """Live: downloads (or reuses psrqpy's cache of) the real catalogue."""
+        pytest.importorskip("psrqpy")
+        df = fetch_atnf_catalogue(snapshot_dir=str(tmp_path), checkupdate=False)
+        version = df["atnf_version"].iloc[0]
+        assert (tmp_path / f"atnf_snapshot_v{version}.csv").exists()
+        row = df[df["jname"] == "J2108+4516"].iloc[0]
+        assert row["bincomp"] == "MS"
+        assert row["pmra_masyr"] == pytest.approx(-4.291)
 
 
 class TestFilterPositionUncertainty:
@@ -137,12 +242,18 @@ class TestFilterHasProperMotion:
 
 class TestApplyPmOverrides:
 
-    def test_overrides_filled_rows_and_ignores_todo_rows(self, tmp_path):
+    def _write(self, tmp_path, rows):
         overrides = tmp_path / "overrides.csv"
         overrides.write_text(
-            "jname,pmra_masyr,pmra_err_masyr,pmdec_masyr,pmdec_err_masyr,ref,notes\n"
-            "J0023+0923,1.0,0.1,2.0,0.2,abc+99,radio timing\n"
-            "J0006+1834,,,,,,still to compile\n"
+            "jname,pmra_masyr,pmra_err_masyr,pmdec_masyr,pmdec_err_masyr,method,ref,notes\n" + rows
+        )
+        return overrides
+
+    def test_overrides_filled_rows_and_ignores_todo_rows(self, tmp_path):
+        overrides = self._write(
+            tmp_path,
+            "J0023+0923,1.0,0.1,2.0,0.2,timing,abc+99,radio timing\n"
+            "J0006+1834,,,,,,,still to compile\n",
         )
         df = read_atnf_long_with_errors(FIXTURES / "e2_input.csv")
         result = apply_pm_overrides(df, overrides_path=overrides)
@@ -151,10 +262,46 @@ class TestApplyPmOverrides:
         assert overridden["pmra_masyr"] == pytest.approx(1.0)
         assert overridden["pmdec_err_masyr"] == pytest.approx(0.2)
         assert overridden["pmra_ref"] == overridden["pmdec_ref"] == "abc+99"
+        assert overridden["pm_method"] == "timing"
 
         untouched = result[result["jname"] == "J0006+1834"].iloc[0]
         original = df[df["jname"] == "J0006+1834"].iloc[0]
         assert untouched["pmra_ref"] == original["pmra_ref"]
+        assert pd.isna(untouched["pm_method"])
+
+    def test_method_sets_provenance(self, tmp_path):
+        """
+        Annika's 2026-11-19 literature search turned up optical PMs (PPMXL,
+        UCAC4) as well as timing/VLBI ones. Optical ones are still
+        measurements of the companion, so they must not count as
+        independent even though their ref isn't in OPTICAL_PM_REFERENCES.
+        """
+        overrides = self._write(
+            tmp_path,
+            "J0000+0000,10.0,0.1,-5.0,0.1,optical,Roeser et al. (2010),\n"
+            "J0000+0001,10.0,0.1,-5.0,0.1,VLBI,Ding et al. (2020b),\n",
+        )
+        matches = pd.DataFrame(
+            {
+                "jname": ["J0000+0000", "J0000+0001", "J0000+0002"],
+                "pmra_masyr": [0.0] * 3, "pmra_err_masyr": [0.1] * 3,
+                "pmdec_masyr": [0.0] * 3, "pmdec_err_masyr": [0.1] * 3,
+                "pmra_ref": ["jkc+18"] * 3, "pmdec_ref": ["jkc+18"] * 3,
+                "pmra": [10.0] * 3, "pmra_error": [0.1] * 3,
+                "pmdec": [-5.0] * 3, "pmdec_error": [0.1] * 3,
+            }
+        )
+        result = confirm_proper_motion(apply_pm_overrides(matches, overrides_path=overrides))
+
+        assert list(result["pm_provenance"]) == ["optical", "pulsar", "optical"]
+        assert list(result["pm_match"]) == [True, True, False]
+        assert list(result["pm_match_independent"]) == [False, True, False]
+
+    def test_missing_method_raises(self, tmp_path):
+        overrides = self._write(tmp_path, "J0023+0923,1.0,0.1,2.0,0.2,,abc+99,\n")
+        df = read_atnf_long_with_errors(FIXTURES / "e2_input.csv")
+        with pytest.raises(ValueError, match="J0023\\+0923"):
+            apply_pm_overrides(df, overrides_path=overrides)
 
     def test_bundled_overrides_file_loads(self):
         df = read_atnf_long_with_errors(FIXTURES / "e2_input.csv")
@@ -172,6 +319,180 @@ class TestFilterInGlobular:
         df = read_atnf_long_with_errors(FIXTURES / "globular_test_long.csv")
         filtered = filter_in_globular(df)
         assert list(filtered["jname"]) == ["J0023+0923"]
+
+    def test_removes_pulsars_atnf_associates_with_a_globular_cluster(self):
+        """
+        gc_pulsar_names.csv misses some cluster pulsars (e.g. 47 Tuc U),
+        but ATNF's ASSOC column flags them as GC.
+        """
+        df = pd.DataFrame(
+            {
+                "jname": ["J0024-7204U", "J1012+5307", "J1302-6350"],
+                "assoc": ["GC", pd.NA, "GRS"],
+            }
+        )
+        assert list(filter_in_globular(df, gc_names=set())["jname"]) == ["J1012+5307", "J1302-6350"]
+        assert len(filter_in_globular(df, gc_names=set(), use_assoc=False)) == 3
+
+
+class TestKnownCompanions:
+
+    def _catalogue(self):
+        return pd.DataFrame(
+            {
+                "jname": ["J1302-6350", "J1012+5307"],
+                "bname": ["B1259-63", pd.NA],
+                "raj_deg": [195.7, 153.1],
+                "decj_deg": [-63.8, 53.1],
+                "pmra_masyr": [-7.01, 2.6],
+                "pmdec_masyr": [-0.53, -25.5],
+                "posepoch_mjd": [57000.0, 55000.0],
+            }
+        )
+
+    @pytest.mark.filterwarnings("ignore:.*known-companions list")
+    def test_bundled_list_has_j0435_from_its_paper(self):
+        """
+        J0435+3233 isn't in ATNF v2.9.0; its timing values are from Yang et
+        al. 2026 (arXiv:2608.01227), Table 1. J2010+5845 was a typo for
+        J0210+5845, so that name appears only once.
+        """
+        known = load_known_companions().set_index("name")
+        assert "J2010+5845" not in known.index
+        assert list(load_known_companions()["name"]).count("J0210+5845") == 1
+        j0435 = add_known_companions(self._catalogue(), known=known.reset_index()).set_index("jname").loc["J0435+3233"]
+        assert j0435["raj_deg"] == pytest.approx(15 * (4 + 35 / 60 + 33.760877 / 3600))
+        assert j0435["decj_deg"] == pytest.approx(32 + 33 / 60 + 7.93339 / 3600)
+        assert (j0435["pmra_masyr"], j0435["pmdec_masyr"]) == (1.31, -3.2)
+        assert j0435["posepoch_mjd"] == 59997.5
+        assert j0435["pm_method"] == "timing"
+        assert not j0435["in_input_catalogue"]
+        assert np.isfinite(j0435["gl_deg"])
+
+    def test_marks_by_jname_or_bname_and_overrides_values(self, tmp_path):
+        known = tmp_path / "known.csv"
+        known.write_text(
+            "name,pmra_masyr,pmra_err_masyr,pmdec_masyr,pmdec_err_masyr,pm_method,ref\n"
+            "B1259-63,-7.1,0.1,-0.4,0.1,VLBI,a paper\n"
+        )
+        result = add_known_companions(self._catalogue(), known_path=str(known)).set_index("jname")
+        assert result.loc["J1302-6350", "forced_query"]
+        assert not result.loc["J1012+5307", "forced_query"]
+        assert result.loc["J1302-6350", "pmra_masyr"] == -7.1
+        assert result.loc["J1302-6350", "pm_method"] == "vlbi"
+        assert result.loc["J1012+5307", "pmra_masyr"] == 2.6
+
+    def test_unknown_pulsar_without_position_is_skipped_with_warning(self, tmp_path):
+        known = tmp_path / "known.csv"
+        known.write_text("name\nJ9999+9999\n")
+        with pytest.warns(UserWarning, match="J9999\\+9999"):
+            result = add_known_companions(self._catalogue(), known_path=str(known))
+        assert len(result) == 2
+
+    def test_proper_motion_needs_a_method(self, tmp_path):
+        known = tmp_path / "known.csv"
+        known.write_text("name,pmra_masyr,pmdec_masyr\nJ1012+5307,1,2\n")
+        with pytest.raises(ValueError, match="pm_method"):
+            add_known_companions(self._catalogue(), known_path=str(known))
+
+
+class TestPositionOnlyAndExpandingSearch:
+
+    def _record_radii(self, monkeypatch, found_at=None):
+        calls = []
+
+        def fake(jname, raj, decj, pmra, pmdec, posepoch, radius_arcsec=1.0, **kwargs):
+            calls.append((jname, radius_arcsec, pmra, pmdec))
+            if found_at is not None and radius_arcsec >= found_at:
+                return pd.DataFrame({"source_id": [1, 2], "offset_arcsec": [radius_arcsec * 0.9, radius_arcsec * 0.5]})
+            return pd.DataFrame()
+
+        monkeypatch.setattr(eliminating_module, "psr_to_gaia", fake)
+        return calls
+
+    def test_pulsar_without_pm_is_searched_position_only_with_wider_radius(self, monkeypatch):
+        calls = self._record_radii(monkeypatch, found_at=0.0)
+        release = GaiaRelease("drx", "t", epoch_jyear=2016.0, baseline_yr=1.0)
+        df = pd.DataFrame(
+            {
+                "jname": ["J0045-7319"],
+                "raj_deg": [11.4],
+                "decj_deg": [-73.3],
+                "pmra_masyr": [np.nan],
+                "pmdec_masyr": [np.nan],
+                "posepoch_mjd": [Time(2006.0, format="jyear").mjd],
+            }
+        )
+        result = get_matches(df, gaia_release=release, no_pm_assumed_masyr=30.0)
+        (_, radius, pmra, pmdec), = calls
+        assert radius == pytest.approx(1.0 + 30.0 * 10.0 / 1000.0)
+        assert (pmra, pmdec) == (0.0, 0.0)
+        assert result["position_only"].all()
+        assert result["search_radius_arcsec"].iloc[0] == pytest.approx(1.3)
+
+    def test_forced_pulsar_expands_until_something_is_found(self, monkeypatch):
+        calls = self._record_radii(monkeypatch, found_at=10.0)
+        df = pd.DataFrame(
+            {
+                "jname": ["J0210+5845", "J1012+5307"],
+                "raj_deg": [32.7, 153.1],
+                "decj_deg": [58.8, 53.1],
+                "pmra_masyr": [-1.1, 2.6],
+                "pmdec_masyr": [-0.5, -25.5],
+                "posepoch_mjd": [58910.0, 55000.0],
+                "forced_query": [True, False],
+            }
+        )
+        result = get_matches(df, expand_radii_arcsec=(3.0, 10.0, 30.0))
+        assert calls == [
+            ("J0210+5845", 1.0, -1.1, -0.5),
+            ("J0210+5845", 3.0, -1.1, -0.5),
+            ("J0210+5845", 10.0, -1.1, -0.5),
+            ("J1012+5307", 1.0, 2.6, -25.5),
+        ]
+        assert set(result["jname"]) == {"J0210+5845"}
+        assert (result["search_radius_arcsec"] == 10.0).all()
+        assert (result["nearest_offset_arcsec"] == 5.0).all()
+        assert not result["position_only"].any()
+
+
+class TestAddBinaryParams:
+
+    def test_median_companion_mass_matches_atnf(self):
+        """
+        ATNF v2.9.0 MEDMASS (pulsar 1.35 Msun, i = 60 deg) for J1012+5307,
+        J0437-4715 and B1259-63, checked via psrqpy on 2026-12-01.
+        """
+        df = pd.DataFrame(
+            {
+                "pb_d": [0.604673, 5.741046, 1236.724526],
+                "a1_lts": [0.581818, 3.366715, 1296.27448],
+                "ecc": [np.nan, 1.9e-5, 0.87],
+            }
+        )
+        result = add_binary_params(df)
+        np.testing.assert_allclose(result["companion_mass_msun"], [0.124641, 0.163681, 4.139869], rtol=1e-4)
+        assert (result["companion_mass_incl_deg"] == 60.0).all()
+
+    def test_no_orbit_gives_nan(self):
+        result = add_binary_params(pd.DataFrame({"pb_d": [17000.0, np.nan], "a1_lts": [np.nan, 1.0]}))
+        assert result["companion_mass_msun"].isna().all()
+
+
+class TestAddBinarityFlags:
+
+    def test_flags_and_missing_columns(self):
+        df = pd.DataFrame(
+            {
+                "ruwe": [1.0, 2.0, 1.0, np.nan],
+                "astrometric_excess_noise_sig": [0.0, 0.0, 28.0, np.nan],
+                "non_single_star": [0, 0, 0, np.nan],
+            }
+        )
+        result = add_binarity_flags(df)
+        assert list(result["high_ruwe"].astype(object)) == [False, True, False, pd.NA]
+        assert list(result["binarity_hint"].astype(object)) == [False, True, True, pd.NA]
+        assert add_binarity_flags(pd.DataFrame({"ruwe": [1.0]}))["gaia_non_single_star"].isna().all()
 
 
 class TestConfirmProperMotion:
@@ -217,6 +538,13 @@ class TestConfirmProperMotion:
         assert result["pm_match"].all()
         assert list(result["pm_provenance"]) == ["pulsar", "optical", "unknown", "optical"]
         assert list(result["pm_match_independent"]) == [True, False, False, False]
+
+    def test_no_pulsar_pm_gives_provenance_none_and_no_match(self):
+        df = self._synthetic_matches()
+        df[["pmra_masyr", "pmdec_masyr", "pmra_err_masyr", "pmdec_err_masyr"]] = np.nan
+        result = confirm_proper_motion(df)
+        assert (result["pm_provenance"] == "none").all()
+        assert not result["pm_match"].any()
 
     def test_provenance_unknown_without_reference_columns(self):
         result = confirm_proper_motion(self._synthetic_matches())
@@ -416,7 +744,7 @@ class TestPsrToGaiaRetry:
         """
         call_count = {"n": 0}
 
-        def flaky_cone_search_async(coordinate, radius):
+        def flaky_cone_search_async(coordinate, radius, **kwargs):
             call_count["n"] += 1
             if call_count["n"] < 3:
                 raise requests.exceptions.HTTPError("Error 500: null")
@@ -433,7 +761,7 @@ class TestPsrToGaiaRetry:
         assert list(result["source_id"]) == [123]
 
     def test_raises_after_exhausting_retries(self, monkeypatch):
-        def always_fails(coordinate, radius):
+        def always_fails(coordinate, radius, **kwargs):
             raise requests.exceptions.HTTPError("Error 500: null")
 
         monkeypatch.setattr(eliminating_module.Gaia, "cone_search_async", always_fails)
@@ -452,7 +780,7 @@ class TestPsrToGaiaRetry:
         retryable failure, not block indefinitely.
         """
 
-        def hangs(coord, radius_arcsec):
+        def hangs(coord, radius_arcsec, table_name=None):
             real_time.sleep(0.5)
             return pd.DataFrame({"source_id": [1]})
 
@@ -475,6 +803,114 @@ class TestPsrToGaiaRetry:
                 backoff_base_seconds=0.01,
                 query_timeout_seconds=0.1,
             )
+
+
+class TestGaiaReleases:
+
+    def test_dr3_is_default_and_complete(self):
+        release = get_gaia_release()
+        assert release.name == "dr3"
+        assert release.table == "gaiadr3.gaia_source"
+        assert release.epoch_jyear == 2016.0
+
+    def test_refuses_release_with_unconfirmed_epoch(self):
+        """
+        A release whose reference epoch isn't confirmed from ESA's docs
+        must be refused, not defaulted: guessing would silently shift every
+        search position by PM x epoch error.
+        """
+        with pytest.raises(ValueError, match="epoch_jyear"):
+            get_gaia_release(GaiaRelease("drx", "gaiadrx.gaia_source", baseline_yr=1.0))
+        with pytest.raises(ValueError, match="unknown Gaia release"):
+            get_gaia_release("dr9")
+
+    def test_dr4_values_from_esa(self):
+        release = get_gaia_release("dr4")
+        assert release.epoch_jyear == 2017.5
+        assert release.baseline_yr == 5.49
+
+    def test_release_output_paths_are_per_release(self):
+        paths = release_output_paths(GaiaRelease("drx", "t", epoch_jyear=2016.0, baseline_yr=1.0))
+        assert paths == {
+            "results": "full_crossmatch_drx_results.csv",
+            "checkpoint": "full_crossmatch_drx_checkpoint.csv",
+        }
+
+    def test_psr_to_gaia_uses_release_table_and_epoch(self, monkeypatch):
+        captured = {}
+
+        def fake_cone_search(coord, radius_arcsec, table_name=None):
+            captured["dec"] = coord.dec.deg
+            captured["table"] = table_name
+            return pd.DataFrame({"source_id": [1]})
+
+        monkeypatch.setattr(eliminating_module, "_run_cone_search", fake_cone_search)
+        release = GaiaRelease("drx", "gaiadrx.gaia_source", epoch_jyear=2017.0, baseline_yr=1.0)
+        posepoch_mjd = Time(2016.0, format="jyear").mjd
+
+        # 1000 mas/yr = 1 arcsec/yr, propagated 1 yr from 2016.0 to 2017.0.
+        psr_to_gaia("J0000+0000", 0.0, 0.0, 0.0, 1000.0, posepoch_mjd, gaia_release=release)
+
+        assert captured["table"] == "gaiadrx.gaia_source"
+        assert captured["dec"] * 3600 == pytest.approx(1.0, rel=1e-6)
+
+
+class TestRateLimit:
+
+    @staticmethod
+    def _rate_limited():
+        return requests.exceptions.HTTPError(
+            "Error 429:\nmaximum number of jobs allowed per user in the queue (50)"
+        )
+
+    def test_waits_out_429_without_using_retries(self, monkeypatch):
+        """
+        Seen 2026-11-13: after a bout of timeouts, the Gaia archive answered
+        HTTP 429 (anonymous users get 50 queued jobs) for several minutes.
+        That's not this pulsar's fault, so it shouldn't count toward
+        max_retries; wait longer and try again.
+        """
+        calls = {"n": 0}
+        sleeps = []
+
+        def fake_cone_search(coord, radius_arcsec, table_name=None):
+            calls["n"] += 1
+            if calls["n"] <= 3:
+                raise self._rate_limited()
+            return pd.DataFrame({"source_id": [7]})
+
+        monkeypatch.setattr(eliminating_module, "_run_cone_search", fake_cone_search)
+        monkeypatch.setattr(eliminating_module.time, "sleep", sleeps.append)
+
+        result = psr_to_gaia(
+            "J0000+0000", 0.0, 0.0, 0.0, 0.0, 55000.0, max_retries=1, rate_limit_wait_seconds=42.0
+        )
+
+        assert list(result["source_id"]) == [7]
+        assert sleeps == [42.0, 42.0, 42.0]
+
+    def test_persistent_429_stops_the_run_instead_of_failing_pulsars(self, tmp_path, monkeypatch):
+        def always_rate_limited(coord, radius_arcsec, table_name=None):
+            raise self._rate_limited()
+
+        monkeypatch.setattr(eliminating_module, "_run_cone_search", always_rate_limited)
+        monkeypatch.setattr(eliminating_module.time, "sleep", lambda seconds: None)
+        checkpoint_file = tmp_path / "checkpoint.csv"
+        df = pd.DataFrame(
+            {
+                "jname": ["J0000+0000"], "raj_deg": [0.0], "decj_deg": [0.0],
+                "pmra_masyr": [0.0], "pmdec_masyr": [0.0], "posepoch_mjd": [55000.0],
+            }
+        )
+
+        with pytest.raises(GaiaRateLimitError):
+            get_matches(df, checkpoint_file=str(checkpoint_file), max_rate_limit_waits=2)
+
+        assert not Path(f"{checkpoint_file}.failed").exists()
+
+    def test_other_http_errors_are_not_rate_limits(self):
+        assert not eliminating_module._is_rate_limited(requests.exceptions.HTTPError("Error 500: null"))
+        assert eliminating_module._is_rate_limited(self._rate_limited())
 
 
 class TestGetMatchesCheckpointing:
@@ -574,6 +1010,50 @@ class TestGetMatchesCheckpointing:
         assert list(result["jname_echo"]) == ["J0001+0000"]
 
 
+    def test_tags_matches_with_release(self, monkeypatch):
+        monkeypatch.setattr(
+            eliminating_module, "psr_to_gaia", lambda jname, *a, **k: pd.DataFrame({"source_id": [1]})
+        )
+        result = get_matches(self._pulsar_df())
+        assert (result["gaia_release"] == "dr3").all()
+
+    def test_refuses_to_resume_checkpoint_from_other_release(self, tmp_path, monkeypatch):
+        """
+        A DR4 run must never resume (and so skip pulsars recorded in) a DR3
+        checkpoint, or vice versa.
+        """
+        monkeypatch.setattr(
+            eliminating_module, "psr_to_gaia", lambda jname, *a, **k: pd.DataFrame({"source_id": [1]})
+        )
+        checkpoint_file = tmp_path / "checkpoint.csv"
+        get_matches(self._pulsar_df(), checkpoint_file=str(checkpoint_file))
+        assert Path(f"{checkpoint_file}.release").read_text().strip() == "dr3"
+
+        other = GaiaRelease("drx", "t", epoch_jyear=2016.0, baseline_yr=1.0)
+        with pytest.raises(ValueError, match="is for Gaia dr3"):
+            get_matches(self._pulsar_df(), checkpoint_file=str(checkpoint_file), gaia_release=other)
+
+    def test_refuses_checkpoint_of_unknown_release(self, tmp_path):
+        checkpoint_file = tmp_path / "checkpoint.csv"
+        Path(f"{checkpoint_file}.done").write_text("J0000+0000\n")
+        with pytest.raises(ValueError, match="no .*release"):
+            get_matches(self._pulsar_df(), checkpoint_file=str(checkpoint_file))
+
+    def test_output_guard_refuses_other_or_unknown_release(self, tmp_path):
+        check = eliminating_module._check_output_release
+        results = tmp_path / "results.csv"
+        check(str(results), "dr3")  # no file yet: fine
+
+        pd.DataFrame({"jname": ["J0000+0000"], "gaia_release": ["dr3"]}).to_csv(results, index=False)
+        check(str(results), "dr3")
+        with pytest.raises(ValueError, match="dr3"):
+            check(str(results), "dr4")
+
+        pd.DataFrame({"jname": ["J0000+0000"]}).to_csv(results, index=False)
+        with pytest.raises(ValueError, match="unknown release"):
+            check(str(results), "dr3")
+
+
 class TestMatchingPipeline:
 
     def test_pipeline_runs_end_to_end_against_a_real_pulsar(self, tmp_path):
@@ -600,6 +1080,7 @@ class TestMatchingPipeline:
             str(output_file),
             radius_arcsec=60.0,
             include_dm_distance=include_dm_distance,
+            force_known_companions=False,
         )
 
         assert output_file.exists()
