@@ -30,9 +30,39 @@ and let her review and commit them.
 - **J0337+1715's independent PM: open question, not verified** (see
   "Literature PMs filled in" below). The Archibald et al. (2018) timing PM
   disagrees with Gaia DR3 by 6.6 mas/yr in Dec, far more than the triple's
-  orbits can produce. As of 2026-11-19 Annika has contacted the PI of the
-  unpublished VLBI work and is waiting to hear back. Ask whether they've
-  replied. Don't treat J0337+1715 as either confirmed or rejected until then.
+  orbits can produce. **The VLBI PI replied (by 2026-12-01):** the original
+  VLBI observations had several problems, so their PM is no more precise
+  than Gaia's. The only fix is new VLBI to build a ~10-yr baseline with the
+  old epochs. Annika plans a **VLBA proposal in January 2027**. She is
+  making a figure of the conflicting PMs (timing vs. Gaia DR2/DR3, and DR4
+  once out) for it, and is checking the timing literature herself for more
+  PM/parallax values. Until new VLBI exists, don't treat J0337+1715 as
+  either confirmed or rejected.
+  **Published timing PMs, checked against the papers 2026-12-01** (mas/yr):
+  - Archibald et al. 2018 (arXiv:1807.02059, Table E.2): 4.51(6), 2.2(2),
+    1σ MCMC. The authors explicitly **recommend against using these
+    timing-derived astrometric values** (systematics not analysed). They
+    fit PM as offsets with the starting PM set to zero.
+  - Voisin et al. 2020 (A&A 638, A24; arXiv:2005.01388, Table 2): μ_α =
+    5.01 +0.17/−0.18, μ_δ = −0.85 +0.69/−0.66, 68% CI. Position epoch MJD
+    57205. **Not independent of Gaia:** used Gaussian priors from Gaia DR2
+    (Table 1: 4.8 ± 1, −4.4 ± 0.8, i.e. 2× DR2's errors).
+  - Voisin et al. 2025 (A&A 693, A143; arXiv:2411.10066v2, Table 4, 68%):
+    two red-noise models. PL3GR: μ_α = 6.137 +0.070/−0.068, μ_δ = −5.34
+    +0.25/−0.26. PlanetGR (circum-ternary planet): 5.982 +0.070/−0.080,
+    −4.83 +0.29/−0.25. Same Gaia DR2 PM priors as Voisin 2020, so also
+    not independent. They say the 2020 μ_δ tension with the Gaia prior
+    "has disappeared". No timing parallax; the fitted distance is printed
+    as 1160 "kpc", presumably pc.
+  - **`independent_pm.csv` now uses Voisin 2025 PlanetGR** for J0337+1715
+    (Annika's call, 2026-12-01: least tension with Gaia; errors symmetrized
+    to the larger side). It's labelled `timing`, so `pm_provenance=pulsar`,
+    even though the fit had Gaia DR2 priors. Against DR3: RA ~2.5σ, Dec
+    ~1.2σ, so it'll pass `pm_match`. `full_crossmatch_results.csv` has
+    **not** been recomputed with it (it still holds Archibald).
+  - Figure: `j0337_pm_comparison.ipynb` -> `j0337_pm_comparison.png`
+    (PMs 3a/3b/Gaia DR2/DR3; `PLOT_IDS` toggles Archibald/Voisin 2020).
+    Gaia DR2's PM correlation is still a TODO (drawn as 0).
 - **Back up and rewrite `full_crossmatch_results.csv` with the orbital-motion
   term on** (requested 2026-11-13, deferred to the next session). Copy it to
   a backup first (e.g. `full_crossmatch_results.pre_orbital_pm.csv`), then:
