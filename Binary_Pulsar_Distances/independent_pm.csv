@@ -1,12 +1,12 @@
-jname,pmra_masyr,pmra_err_masyr,pmdec_masyr,pmdec_err_masyr,ref,notes
-J0337+1715,,,,,,ATNF PM is jkc+18 (Gaia DR2); needs a timing PM
-J1048+2339,,,,,,ATNF PM is qyb+15 (APOP optical); needs a timing PM
-J1227-4853,,,,,,ATNF PM is jkc+18 (Gaia DR2); needs a timing PM
-J1417-4402,,,,,,ATNF PM is jkc+18 (Gaia DR2); needs a timing PM
-J1431-4715,,,,,,ATNF PM is jkc+18 (Gaia DR2) with PMDEC sign flipped; needs a timing PM
-J1653-0158,,,,,,ATNF PM is gaia18 (Gaia DR2); needs a timing PM
-J1723-2837,,,,,,ATNF PM is jkc+18 (Gaia DR2); needs a timing PM
-J2032+4127,,,,,,ATNF PM is jkc+18 (Gaia DR2); needs a timing PM
-J2129-0429,,,,,,ATNF PM is jkc+18 (Gaia DR2); needs a timing PM
-J2339-0533,,,,,,ATNF PM is jkc+18 (Gaia DR2); needs a timing PM
-J1012+5307,,,,,,ATNF gives no PM reference; find the source
+jname,pmra_masyr,pmra_err_masyr,pmdec_masyr,pmdec_err_masyr,method,ref,notes
+J0337+1715,4.51,0.06,2.2,0.2,timing,Archibald et al. (2018),"ATNF PM is jkc+18 (Gaia DR2). Timing PM. Disagrees with Gaia DR3 by 25.7 sigma in Dec: OPEN, not verified. VLBI taken but unpublished; Annika contacted the PI 2026-11-19"
+J1048+2339,-7.8,6.2,-9.7,6.2,optical,Roeser et al. (2010),"ATNF PM is qyb+15 (APOP optical). Also optical (PPMXL). No timing or VLBI PM published"
+J1227-4853,,,,,,,"ATNF PM is jkc+18 (Gaia DR2). No timing, VLBI or other PM; no distance before Jennings et al. 2018"
+J1417-4402,-8.8,5.0,-3.1,4.7,optical,Strader et al. (2015),"ATNF PM is jkc+18 (Gaia DR2). Optical (UCAC4 counterpart). No timing or VLBI"
+J1431-4715,,,,,,,"ATNF PM is jkc+18 (Gaia DR2) with PMDEC sign flipped. No independent PM found (a value tried 2026-11-19 was for the wrong source)"
+J1653-0158,-19.62,1.86,-3.74,1.12,optical,Romani et al. (2014),"ATNF PM is gaia18 (Gaia DR2). Method unclear, but not timing or VLBI"
+J1723-2837,,,,,,,"ATNF PM is jkc+18 (Gaia DR2). Crawford et al. (2013): v_perp < 170 km/s from timing (Shklovskii), d = 0.75 kpc, but no PMRA/PMDEC. No VLBI"
+J2032+4127,,,,,,,"ATNF PM is jkc+18 (Gaia DR2). No timing, VLBI or other PM"
+J2129-0429,,,,,,,"ATNF PM is jkc+18 (Gaia DR2). No timing, VLBI or other PM"
+J2339-0533,,,,,,,"ATNF PM is jkc+18 (Gaia DR2). No timing, VLBI or other PM"
+J1012+5307,2.68,0.03,-25.38,0.06,VLBI,Ding et al. (2020b),"ATNF gives no PM reference. VLBI astrometry"
