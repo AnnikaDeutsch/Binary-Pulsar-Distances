@@ -18,6 +18,24 @@
   when a branch's work is complete and tested, or when it's been unmerged for
   a while. Keep it to a line or two, with a suggested commit message.
 
+## Plot style: use it for every plot
+
+Every plot in this repo follows the style of the J0337+1715 proper-motion
+figure (`j0337_pm_comparison.ipynb`), saved as `psrmatch.mplstyle`. Load it
+with `plt.style.use("psrmatch.mplstyle")`. It sets serif type, a full box with
+inward ticks on all four sides, minor ticks, and 300 dpi. Also:
+- Titles are large, centered and short. Name what is actually
+  plotted: Gaia data on a companion is titled e.g. "J2129-0429's companion",
+  not just the pulsar's name. No Gaia source ID in the title (too busy).
+- Light curves get light gray grid lines (`#e5e5e5`, 0.6 pt) behind the data.
+  Data markers get a thin white edge.
+- Colors: blue `#257de0`, orange `#f47230`, aqua `#00b894`, gold `#c98a00`, in
+  that order. Gaia bands: G `#191919`, BP `#257de0`, RP `#ec4647`.
+  Stacked band panels go in wavelength order, top to bottom: BP, G, RP.
+- Explain lines and symbols in a legend, not in an axis label. Make the legend
+  large enough to read easily, with an outline. Put key numbers such as
+  P_orb there too.
+
 ## Open to-do for Annika (check at the start of each session)
 
 - **DR4 release-day checklist (2026-12-02, archive back 12:00 CET).** All
