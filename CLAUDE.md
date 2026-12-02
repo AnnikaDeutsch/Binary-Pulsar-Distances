@@ -36,6 +36,92 @@ inward ticks on all four sides, minor ticks, and 300 dpi. Also:
   large enough to read easily, with an outline. Put key numbers such as
   P_orb there too.
 
+## REPORT THIS TO ANNIKA AT THE START OF THE NEXT SESSION
+
+Annika asked for this on 2026-12-02. Tell her the notes in this section at
+the start of the next session, unprompted. Then remove this heading's
+"report" instruction, but keep the notes (rename to "DR3 vs. DR4 comparison").
+
+### DR3 vs. DR4 comparison (2026-12-02)
+
+DR4 is out and the cross-match has been run on it. DR3 was rerun with the same
+344 pulsars and the same code; no search failed in either. All 77 DR3 matches
+are still in DR4 (J1913+0618 under a new ID). DR4 has 95 matches (68 pulsars;
+DR3: 59). DR4 searched two tables (`gaia_source` and `all_source_astrometry`);
+DR3 only has the first kind. Checked against `gaiadr4.dr3_neighbourhood` and a
+2" search of DR3 around each new star.
+
+**19 DR4 matches aren't in the DR3 results, 17 of them really new:**
+- 8: pulsar had no DR3 match (table below). None is confirmed.
+- 7: an extra star next to one DR3 already matched (J0045-7319, J1302-6350,
+  J1536-4948, J1628-3205, J1803-6707, J1913+0618, J2215+5135), all
+  all_source only. May be duplicates or bad detections; not checked one by one.
+- 2: near J1740-3052 but 16" and 21" away, so probably unrelated.
+- 2 not new: J1855-1436 (just outside our DR3 search circle) and J1913+0618
+  (DR3 ID 4306019007094844800, DR4 ID 4306019007103986176).
+
+| Pulsar | G | Offset | View |
+|---|---|---|---|
+| J1738+0333 | 21.3 | 0.02" | best lead (all_source only) |
+| J1727-2946 | 20.7 | 0.30" | worth checking |
+| J1946+3417 | 21.0 | 0.67" | PM agrees but probably chance; negative parallax |
+| J1801-3210 | 20.3 | 0.79" | weak |
+| J0614-3329 | 21.5 | 0.22" | probably false (Gaia `spurious_class` set, all_source only) |
+| J1947+2011_P | 22.0 | 0.29" | probably false (same) |
+| J1915+1606 | 21.5 | 0.37" | probably false (same) |
+| J0641+0448 | 21.5 | 0.85" | probably false (same) |
+
+Only J1946+3417 of the 8 has a measured PM and parallax. The meanings of the
+`quality_flag`/`spurious_class` codes have not been looked up in ESA's docs.
+
+**Stars in both (76 with the same ID):** median parallax error down 34%, PM
+errors down about 66%.
+
+| Pulsars with | DR3 | DR4 |
+|---|---|---|
+| `pm_match` | 33 | 30 |
+| `pm_match_independent` | 23 | 21 |
+| that + reliable parallax | 6 | 8 |
+
+- The 8: J0337+1715, J0437-4715, J1012+5307, J1024-0719, J1036-8317,
+  J1302-6350 (B1259-63), J2039-5617, J2129-0429. Gained: J0337+1715 (PM not
+  truly independent: Voisin 2025 used Gaia DR2 priors), J1036-8317,
+  J2039-5617. Lost: J1023+0038.
+- `pm_match` lost: J1023+0038 (RA 3.48 sigma), J1803-6707 (3.33), J1435-6100
+  (3.30), J2108+4516 (3.07). Smaller errors make the test stricter, so these
+  are not rejections. Gained: J1946+3417.
+- J1302-6350's parallax changed 0.443 -> 0.386 mas (3.5 sigma), distance 2.26
+  -> 2.59 kpc, the same as the VLBI distance Jennings lists. Check it.
+- Files (gitignored): `full_crossmatch_dr4_results.csv`/`.xlsx`,
+  `full_crossmatch_dr3_results.csv`, `full_crossmatch_dr3_vs_dr4.xlsx` (sheets:
+  new in DR4, in both, changed status).
+
+### DR4 light curve of J2129-0429's companion (2026-12-02)
+
+`dr4_lightcurves.ipynb` (time and phase plots, DR4 epoch photometry of
+2672030065446134656; download code in the notebook untested, it used the saved
+file). Panels BP, G, RP. One RP point (15.24 at MJD 57852.595, 9.2 sigma from
+the median) is off scale and drawn as a triangle: probably a bad measurement,
+since G and BP are normal at the same time. Gaia's flags for it not decoded.
+Gaia passband ranges quoted to Annika were from memory (BP 330-680, G 330-1050,
+RP 640-1050 nm); check ESA's docs before using them in a paper.
+
+### Next steps
+
+1. Look into J1738+0333 (best new lead) and J1023+0038's PM mismatch.
+2. Check J1302-6350's parallax change and the 7 extra nearby stars.
+3. Fix ID rounding in the results CSV: `winning_source_id_astro`,
+   `winning_source_id_phot`, `expected_gaia_dr3_source_id` are saved as floats.
+4. Make DR4 the default release, then update `galactic_projections.ipynb`.
+5. Optional: draft a psrqpy bug report. It mixed J0437-4715's rbs+24 position
+   with its sbf+24 epoch; our reader is fixed, and ATNF itself was right.
+6. The DR4 release-day checklist below is done (`gaiadr4.gaia_source`,
+   `ref_epoch` 2017.5 confirmed; both tables searched; archive login through
+   `~/.gaia_credentials`, which Claude must not open).
+7. **Commit reminder:** Annika committed the light curve files on 2026-12-02.
+   These CLAUDE.md notes were added after that and may still be uncommitted.
+   The branch `dr4-crossmatch` is not merged into `main` yet.
+
 ## Open to-do for Annika (check at the start of each session)
 
 - **DR4 release-day checklist (2026-12-02, archive back 12:00 CET).** All
