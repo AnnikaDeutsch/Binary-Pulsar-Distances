@@ -1,15 +1,16 @@
 import os
 import re
+import threading
 import time
 import warnings
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 
 import numpy as np
 import pandas as pd
 import requests
 import astropy.units as u
 from astropy.coordinates import SkyCoord
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from astropy.time import Time
 from astroquery.gaia import Gaia
@@ -18,12 +19,22 @@ from .atnf import _add_galactic, read_atnf
 
 # astroquery/the Gaia TAP+ client has no configurable request timeout, so a
 # stalled server-side job or network black hole can hang a query forever.
-# Queries are run in a worker thread and bounded by this wall-clock timeout
-# instead; a hang is treated the same as any other transient failure (see
-# psr_to_gaia). The thread itself can't be killed if it's genuinely stuck --
-# it's abandoned and the underlying connection will eventually time out on
-# its own -- but the calling loop is freed to retry or move on.
-_QUERY_EXECUTOR = ThreadPoolExecutor(max_workers=4)
+# Each query runs in its own daemon thread, bounded by a wall-clock timeout;
+# a hang is treated like any other transient failure (see psr_to_gaia). A
+# stuck thread can't be killed, so it's abandoned. Threads aren't pooled:
+# with a pool of 4, four hung queries filled it on 2026-12-02 and every later
+# query timed out without being sent.
+def _submit_query(function, *args):
+    future = Future()
+
+    def run():
+        try:
+            future.set_result(function(*args))
+        except BaseException as exc:
+            future.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True).start()
+    return future
 
 
 @dataclass(frozen=True)
@@ -41,12 +52,22 @@ class GaiaRelease:
         baseline_yr (float or None): Length of the release's astrometric
             observing window, in years (see :func:`add_orbital_pm_term`).
             ``None`` means not yet confirmed.
+        all_source_table (str or None): Larger, less selective table to
+            search in a second pass (see :func:`matching_pipeline`), if the
+            release has one.
+        flags_table (str or None): Table of per-source flags (binarity,
+            which epoch data exist), see :func:`add_gaia_extras`.
+        photometry_table (str or None): Table with photometry for sources in
+            ``all_source_table``, which has no calibrated magnitudes.
     """
 
     name: str
     table: str
     epoch_jyear: float = None
     baseline_yr: float = None
+    all_source_table: str = None
+    flags_table: str = None
+    photometry_table: str = None
 
 
 # Only add or change a release's values from ESA's own documentation for
@@ -56,10 +77,17 @@ GAIA_RELEASES = {
     "dr3": GaiaRelease("dr3", "gaiadr3.gaia_source", epoch_jyear=2016.0, baseline_yr=2.84),
     # DR4 (release 2026-12-02). Reference epoch J2017.5 and time span
     # 2014-07-25 to 2020-01-20 (66 months) from ESA's DR4 content page,
-    # https://www.cosmos.esa.int/web/gaia/dr4 (checked 2026-12-01). That
-    # page doesn't give the archive schema, so the "gaiadr4." prefix is
-    # still a guess: confirm it against the live archive on release day.
-    "dr4": GaiaRelease("dr4", "gaiadr4.gaia_source", epoch_jyear=2017.5, baseline_yr=5.49),
+    # https://www.cosmos.esa.int/web/gaia/dr4 (checked 2026-12-01). Table
+    # names confirmed against the live archive's table list 2026-12-02.
+    "dr4": GaiaRelease(
+        "dr4",
+        "gaiadr4.gaia_source",
+        epoch_jyear=2017.5,
+        baseline_yr=5.49,
+        all_source_table="gaiadr4.all_source_astrometry",
+        flags_table="gaiadr4.all_source_flags",
+        photometry_table="gaiadr4.all_source_photometry",
+    ),
 }
 
 DEFAULT_GAIA_RELEASE = "dr3"
@@ -425,11 +453,59 @@ def add_known_companions(df, known=None, known_path=None):
     return df
 
 
+def gaia_login(credentials_file="~/.gaia_credentials"):
+    """Logs in to the Gaia archive, for its higher queue limits.
+
+    The archive's queue for anonymous users fills up when it's busy (HTTP
+    429), so log in before a large run. Being logged in on the archive's web
+    page doesn't count; this logs in this Python session.
+
+    Args:
+        credentials_file (str, optional): File with the user name on the
+            first line and the password on the second. Keep it outside the
+            repository and private (``chmod 600``).
+
+    Raises:
+        FileNotFoundError: If the file doesn't exist.
+        PermissionError: If other users of this computer can read the file.
+    """
+    path = os.path.expanduser(credentials_file)
+    if os.stat(path).st_mode & 0o077:
+        raise PermissionError(f"{path} is readable by other users; run: chmod 600 {path}")
+    Gaia.login(credentials_file=path)
+
+
+def _lower_source_id(table):
+    # The archive's capitalization of this one column has varied.
+    return table.rename(columns={c: "source_id" for c in table.columns if c.lower() == "source_id"})
+
+
 def _run_cone_search(coord, radius_arcsec, table_name=None):
-    job = Gaia.cone_search_async(
+    # Synchronous: these queries are tiny, and asynchronous jobs that time
+    # out stay in the archive's queue and use up its job limit.
+    job = Gaia.cone_search(
         coordinate=coord, radius=u.Quantity(radius_arcsec, u.arcsec), table_name=table_name
     )
-    return job.get_results().to_pandas()
+    return _lower_source_id(job.get_results().to_pandas())
+
+
+def _run_adql(query):
+    return _lower_source_id(Gaia.launch_job(query).get_results().to_pandas())
+
+
+def _check_ref_epoch(gaia_matches, release):
+    """Warns if the archive's reference epoch isn't the one positions were propagated to."""
+    if "ref_epoch" in gaia_matches.columns:
+        # Sources with only a position (no proper motion) carry their own
+        # epoch in DR4's all-source table, so they aren't part of the check.
+        rows = gaia_matches[gaia_matches["pmra"].notna()] if "pmra" in gaia_matches.columns else gaia_matches
+        found = pd.to_numeric(rows["ref_epoch"], errors="coerce").dropna().unique()
+        if len(found) and not np.allclose(found.astype(float), release.epoch_jyear):
+            warnings.warn(
+                f"{release.table} has ref_epoch {sorted(found)}, but GAIA_RELEASES says "
+                f"{release.epoch_jyear}; search positions were propagated to the wrong epoch"
+            )
+    return gaia_matches
 
 
 def _add_offsets(gaia_matches, coord):
@@ -518,7 +594,9 @@ def psr_to_gaia(
     pmra_degyr = (pmra_masyr * u.mas / u.yr).to(u.deg / u.yr)
     pmdec_degyr = (pmdec_masyr * u.mas / u.yr).to(u.deg / u.yr)
 
-    new_ra = raj_deg * u.deg + pmra_degyr * year_diff
+    # Catalogue pmra includes the cos(dec) factor, so divide it out to get
+    # the change in the RA coordinate.
+    new_ra = raj_deg * u.deg + pmra_degyr * year_diff / np.cos(np.radians(decj_deg))
     new_dec = decj_deg * u.deg + pmdec_degyr * year_diff
 
     Gaia.ROW_LIMIT = 2000
@@ -528,8 +606,9 @@ def psr_to_gaia(
     rate_limit_waits = 0
     while True:
         try:
-            future = _QUERY_EXECUTOR.submit(_run_cone_search, coord, radius_arcsec, release.table)
-            return _add_offsets(future.result(timeout=query_timeout_seconds), coord)
+            future = _submit_query(_run_cone_search, coord, radius_arcsec, release.table)
+            gaia_matches = _check_ref_epoch(future.result(timeout=query_timeout_seconds), release)
+            return _add_offsets(gaia_matches, coord)
         except (requests.exceptions.RequestException, FutureTimeoutError) as exc:
             if _is_rate_limited(exc):
                 rate_limit_waits += 1
@@ -777,6 +856,100 @@ def get_matches(
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, ignore_index=True).drop_duplicates()
+
+
+def combine_passes(main_matches, all_source_matches):
+    """Merges matches from a release's main table with those from its all-source table.
+
+    A source found in both keeps its main-table values (that table holds the
+    preferred astrometry), plus any columns only the all-source table has.
+
+    Args:
+        main_matches (pandas.DataFrame): :func:`get_matches` on the main table.
+        all_source_matches (pandas.DataFrame): :func:`get_matches` on the
+            release's ``all_source_table``.
+
+    Returns:
+        pandas.DataFrame: Every candidate from either table, with boolean
+            ``found_in_gaia_source``, ``found_in_all_source`` and
+            ``all_source_only`` (found only in the all-source table, so it
+            isn't in the cleaner sample: check it carefully) columns, and
+            ``nearest_offset_arcsec`` recomputed over both.
+    """
+    keys = ["jname", "source_id"]
+    main, extra = main_matches.copy(), all_source_matches.copy()
+    if len(main) == 0 and len(extra) == 0:
+        return main
+    if len(main) == 0:
+        main = pd.DataFrame(columns=keys)
+    if len(extra) == 0:
+        extra = pd.DataFrame(columns=keys)
+
+    main_keys = set(map(tuple, main[keys].to_numpy(dtype=object)))
+    extra_keys = set(map(tuple, extra[keys].to_numpy(dtype=object)))
+    new = extra[[key not in main_keys for key in map(tuple, extra[keys].to_numpy(dtype=object))]].copy()
+    shared_index = [key in extra_keys for key in map(tuple, main[keys].to_numpy(dtype=object))]
+
+    main["found_in_gaia_source"] = True
+    main["found_in_all_source"] = shared_index
+    new["found_in_gaia_source"] = False
+    new["found_in_all_source"] = True
+    if len(main) == 0:
+        combined = new
+    else:
+        only_extra = [c for c in extra.columns if c not in main.columns]
+        if only_extra:
+            main = main.merge(extra[keys + only_extra].drop_duplicates(keys), on=keys, how="left")
+        combined = main if len(new) == 0 else pd.concat([main, new], ignore_index=True)
+    combined = combined.reset_index(drop=True)
+    combined["all_source_only"] = ~combined["found_in_gaia_source"].astype(bool)
+    if "offset_arcsec" in combined.columns:
+        combined["nearest_offset_arcsec"] = combined.groupby("jname")["offset_arcsec"].transform("min")
+    return combined
+
+
+_EXTRA_FLAG_COLUMNS = (
+    "in_gaia_source", "non_single_star", "has_epoch_astrometry", "has_epoch_photometry", "has_epoch_rv",
+)
+_EXTRA_PHOTOMETRY_COLUMNS = ("phot_g_mean_mag", "phot_bp_mean_mag", "phot_rp_mean_mag", "bp_rp")
+
+
+def add_gaia_extras(matches_df, gaia_release=DEFAULT_GAIA_RELEASE, chunk_size=200):
+    """Looks up flags and photometry that a release keeps in separate tables.
+
+    In DR4, ``non_single_star`` and the flags saying which epoch data exist
+    moved out of ``gaia_source``, and ``all_source_astrometry`` has no
+    calibrated magnitudes. Values already present are never replaced.
+
+    Args:
+        matches_df (pandas.DataFrame): Matches with a ``source_id`` column.
+        gaia_release (str or GaiaRelease, optional): See :func:`psr_to_gaia`.
+        chunk_size (int, optional): Sources looked up per query.
+
+    Returns:
+        pandas.DataFrame: ``matches_df`` with those columns added. Unchanged
+            for a release without such tables (DR3).
+    """
+    release = get_gaia_release(gaia_release)
+    df = matches_df.copy()
+    ids = sorted({int(i) for i in df["source_id"]}) if len(df) else []
+    for table, columns in (
+        (release.flags_table, _EXTRA_FLAG_COLUMNS),
+        (release.photometry_table, _EXTRA_PHOTOMETRY_COLUMNS),
+    ):
+        if table is None or not ids:
+            continue
+        frames = []
+        for start in range(0, len(ids), chunk_size):
+            id_list = ",".join(map(str, ids[start:start + chunk_size]))
+            frames.append(
+                _run_adql(f"SELECT source_id, {', '.join(columns)} FROM {table} WHERE source_id IN ({id_list})")
+            )
+        found = pd.concat(frames, ignore_index=True).drop_duplicates("source_id").set_index("source_id")
+        for column in columns:
+            values = df["source_id"].map(found[column])
+            df[column] = df[column].where(df[column].notna(), values) if column in df.columns else values
+    return df
 
 
 # Kept for backward compatibility; see GAIA_RELEASES.
@@ -1086,7 +1259,8 @@ def add_binarity_flags(matches_df, ruwe_threshold=1.4, excess_noise_sig_threshol
             ``high_ruwe``, ``significant_excess_noise``,
             ``gaia_non_single_star`` (``non_single_star > 0``) and
             ``binarity_hint`` (any of them) columns. A flag is NA when its
-            Gaia column is missing or empty.
+            Gaia column is missing or empty; ``binarity_hint`` is NA only
+            when all three are.
     """
     df = matches_df.copy()
 
@@ -1101,7 +1275,10 @@ def add_binarity_flags(matches_df, ruwe_threshold=1.4, excess_noise_sig_threshol
         "astrometric_excess_noise_sig", lambda v: v > excess_noise_sig_threshold
     )
     df["gaia_non_single_star"] = flag("non_single_star", lambda v: v > 0)
-    df["binarity_hint"] = df["high_ruwe"] | df["significant_excess_noise"] | df["gaia_non_single_star"]
+    # NA only if no indicator is available: DR4 has no excess-noise
+    # significance, which shouldn't hide what the other two say.
+    flags = df[["high_ruwe", "significant_excess_noise", "gaia_non_single_star"]]
+    df["binarity_hint"] = flags.fillna(False).any(axis=1).astype("boolean").mask(flags.isna().all(axis=1))
     return df
 
 
@@ -1316,6 +1493,7 @@ def matching_pipeline(
     known_companions_file=None,
     no_pm_assumed_masyr=30.0,
     expand_radii_arcsec=(3.0, 10.0, 30.0),
+    include_all_source=True,
 ):
     """Runs the full ATNF-to-Gaia cross-match pipeline end to end.
 
@@ -1383,6 +1561,13 @@ def matching_pipeline(
         no_pm_assumed_masyr (float, optional): See :func:`get_matches`.
         expand_radii_arcsec (sequence of float, optional): See
             :func:`get_matches`. Applies to must-query pulsars.
+        include_all_source (bool, optional): Whether to search the release's
+            larger all-source table in a second pass, if it has one (DR4
+            does). Candidates found only there get ``all_source_only=True``
+            (see :func:`combine_passes`). The second pass keeps its own
+            checkpoint, ``<checkpoint_file>.all_source.csv``. To get
+            main-table results sooner, run with this off and then again with
+            it on: the finished first pass is read from its checkpoint.
 
     Returns:
         pandas.DataFrame: The final matches table (also written to ``output_file``).
@@ -1406,20 +1591,31 @@ def matching_pipeline(
         forced = catalogue[catalogue["forced_query"] & ~catalogue["jname"].isin(df["jname"])]
         df = pd.concat([df, forced], ignore_index=True)
 
-    matches = get_matches(
-        df,
+    query_options = dict(
         radius_arcsec=radius_arcsec,
         max_retries=max_retries,
         backoff_base_seconds=backoff_base_seconds,
         query_timeout_seconds=query_timeout_seconds,
-        checkpoint_file=checkpoint_file,
-        gaia_release=release,
         rate_limit_wait_seconds=rate_limit_wait_seconds,
         max_rate_limit_waits=max_rate_limit_waits,
         no_pm_assumed_masyr=no_pm_assumed_masyr,
         expand_radii_arcsec=expand_radii_arcsec,
     )
+    matches = get_matches(df, checkpoint_file=checkpoint_file, gaia_release=release, **query_options)
+    if include_all_source and release.all_source_table is not None:
+        # A distinct name, so neither pass can resume the other's checkpoint.
+        all_source = replace(release, name=f"{release.name}_all_source", table=release.all_source_table)
+        all_source_matches = get_matches(
+            df,
+            checkpoint_file=f"{checkpoint_file}.all_source.csv" if checkpoint_file else None,
+            gaia_release=all_source,
+            **query_options,
+        )
+        if len(all_source_matches) > 0:
+            all_source_matches["gaia_release"] = release.name
+        matches = combine_passes(matches, all_source_matches)
     if len(matches) > 0:
+        matches = add_gaia_extras(matches, gaia_release=release)
         if include_orbital_pm:
             if {"pb_d", "a1_lts"} <= set(matches.columns):
                 matches = add_binary_params(matches)

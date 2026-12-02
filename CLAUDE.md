@@ -1,12 +1,22 @@
 # PSRmatch (Binary-Pulsar-Distances)
 
-## NEVER MAKE COMMITS
+## NEVER COMMIT, NEVER MERGE, ALWAYS WORK ON A BRANCH
 
-**Do not run `git commit` (or `git push`) in this repo under any
-circumstances, even if asked to "commit" as part of a larger task or if it
-seems like the natural next step after finishing work.** Annika (the user)
-always makes commits herself. Stage or leave changes as working-tree edits
-and let her review and commit them.
+- **Never run `git commit`, `git push` or `git merge`** (or anything else that
+  commits or merges, such as `git pull`, `git rebase`, `git cherry-pick`, or
+  merging a pull request) in this repo under any circumstances, even if asked
+  to as part of a larger task or if it seems like the natural next step.
+  Annika (the user) always commits and merges herself. Leave changes as
+  working-tree edits for her to review.
+- **Never work on `main`.** Before editing anything, check
+  `git branch --show-current`. If it's `main`, tell Annika and switch to a
+  separate branch first (`git switch -c <topic>`, or an existing branch for
+  that topic). Annika merges branches into `main` periodically.
+- **Remind Annika to commit and merge periodically.** Suggest a commit when a
+  piece of work is finished and its tests pass, before anything risky, and at
+  the end of a session with uncommitted changes. Suggest merging into `main`
+  when a branch's work is complete and tested, or when it's been unmerged for
+  a while. Keep it to a line or two, with a suggested commit message.
 
 ## Open to-do for Annika (check at the start of each session)
 

@@ -76,7 +76,10 @@ matching_pipeline("atnf_snapshot_v2.9.0.csv", paths["results"], checkpoint_file=
 `matching_pipeline` also accepts an ATNF "long with errors" text export. A full run makes
 one Gaia query per pulsar (a few hours for ~200 pulsars; ATNF v2.9.0 gives ~340 including
 position-only pulsars, or ~210 with `require_proper_motion=True`); with a `checkpoint_file` it can
-be interrupted and resumed. For Gaia DR4, pass `release_output_paths("dr4")` and `gaia_release="dr4"`.
+be interrupted and resumed. For Gaia DR4, pass `release_output_paths("dr4")` and `gaia_release="dr4"`. DR4 is searched in two passes, `gaia_source` and then the larger
+`all_source_astrometry`; candidates found only in the second have `all_source_only=True`. Log in first with
+`gaia_login()`, since the archive's anonymous queue fills up: put your user name and password on two lines of
+`~/.gaia_credentials` and run `chmod 600 ~/.gaia_credentials`.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 

@@ -12,6 +12,8 @@ from astropy.time import Time
 
 import Binary_Pulsar_Distances.eliminating as eliminating_module
 from Binary_Pulsar_Distances.atnf import (
+    consistent_astrometry,
+    parse_psrcat_db,
     SNAPSHOT_COLUMNS,
     _psrqpy_to_schema,
     fetch_atnf_catalogue,
@@ -181,6 +183,67 @@ class TestPsrqpyAtnf:
         row = df[df["jname"] == "J2108+4516"].iloc[0]
         assert row["bincomp"] == "MS"
         assert row["pmra_masyr"] == pytest.approx(-4.291)
+
+
+class TestConsistentAstrometry:
+    # J0437-4715's real lines from ATNF v2.9.0.
+    DB = """#CATALOGUE 2.9.0
+PSRJ     J0437-4715                    jlh+93
+RAJ      04:37:15.9284039         2    rbs+24
+DECJ     -47:15:09.303707         2    rbs+24
+POSEPOCH 55486                         rbs+24
+PMRA     121.4429                 5    rbs+24
+PMDEC    -71.4715                 5    rbs+24
+ELONG    50.469059178             11   sbf+24
+ELAT     -67.873319464            5    sbf+24
+POSEPOCH 59187                         sbf+24
+PMELONG  85.96                    2    sbf+24
+PMELAT   -111.60                  2    sbf+24
+PEPOCH   55486                         rbs+24
+@-----
+"""
+
+    def test_position_epoch_and_pm_come_from_one_paper(self):
+        out = consistent_astrometry(parse_psrcat_db(self.DB)["J0437-4715"])
+        # The rbs+24 position moved to sbf+24's epoch by the proper motion.
+        # (ATNF's website is 5.8 mas away: psrcat converts with an obliquity
+        # of 84381.412", not the 84381.406" that fits this and 25 others.)
+        dt = (59187 - 55486) / 365.25
+        dec0 = -(47 + 15 / 60 + 9.303707 / 3600)
+        ra = 15 * (4 + 37 / 60 + 15.9284039 / 3600) + 121.4429 * dt / 3.6e6 / np.cos(np.radians(dec0))
+        dec = dec0 - 71.4715 * dt / 3.6e6
+        assert abs(out["raj_deg"] - ra) * 3.6e6 < 0.5  # mas
+        assert abs(out["decj_deg"] - dec) * 3.6e6 < 0.5
+        assert out["posepoch_mjd"] == 59187 and out["posepoch_ref"] == "sbf+24"
+        assert out["pmra_masyr"] == pytest.approx(121.44, abs=0.1)
+        assert out["pmdec_masyr"] == pytest.approx(-71.47, abs=0.1)
+        assert out["astrometry_source"] == "same_paper"
+
+    def test_single_equatorial_position_is_left_alone(self):
+        lines = [l for l in self.DB.splitlines() if "sbf+24" not in l]
+        assert consistent_astrometry(parse_psrcat_db("\n".join(lines))["J0437-4715"]) is None
+
+    def test_ecliptic_pm_with_equatorial_position(self):
+        # J0700+6418 in v2.9.0. psrqpy gives no error for this PM.
+        db = """PSRJ J0700+6418
+RAJ 07:00:37.802 4 hlk+04
+DECJ 64:18:11.20 4 hlk+04
+POSEPOCH 48806.0 hlk+04
+PMELONG -6 5 hllk05
+PMELAT -8 8 hllk05
+@-----
+"""
+        out = consistent_astrometry(parse_psrcat_db(db)["J0700+6418"])
+        assert out["pmra_masyr"] == pytest.approx(-7.05, abs=0.01)
+        assert out["pmdec_masyr"] == pytest.approx(-7.09, abs=0.01)
+        assert 5 < out["pmra_err_masyr"] < 8 and 5 < out["pmdec_err_masyr"] < 8
+
+    def test_equatorial_listed_last_wins(self):
+        lines = self.DB.splitlines()
+        swapped = lines[:2] + lines[7:12] + lines[2:7] + lines[12:]
+        out = consistent_astrometry(parse_psrcat_db("\n".join(swapped))["J0437-4715"])
+        assert "raj_deg" not in out and out["posepoch_mjd"] == 55486
+        assert out["pmra_masyr"] == 121.4429 and out["pmra_err_masyr"] == pytest.approx(5e-4)
 
 
 class TestFilterPositionUncertainty:
@@ -734,6 +797,88 @@ class TestAddDmDistance:
         assert result["dm_distance_pc"].iloc[0] == pytest.approx(267.3, rel=0.2)
 
 
+class TestTwoPasses:
+
+    def test_combine_flags_all_source_only(self):
+        big = 4295806720123456789  # must survive exactly (no float round trip)
+        main = pd.DataFrame({"jname": ["A", "B"], "source_id": [1, 2], "ra": [10.0, 20.0],
+                             "offset_arcsec": [0.5, 0.2]})
+        extra = pd.DataFrame({"jname": ["A", "A", "C"], "source_id": [1, big, 4], "ra": [99.0, 11.0, 30.0],
+                              "offset_arcsec": [0.5, 0.1, 0.3], "quality_flag": [7, 8, 9]})
+        out = eliminating_module.combine_passes(main, extra).set_index("source_id")
+        assert set(out.index) == {1, 2, big, 4}
+        assert out["all_source_only"].to_dict() == {1: False, 2: False, big: True, 4: True}
+        assert out["found_in_all_source"].to_dict() == {1: True, 2: False, big: True, 4: True}
+        assert out.loc[1, "ra"] == 10.0 and out.loc[1, "quality_flag"] == 7
+        assert out.loc[1, "nearest_offset_arcsec"] == 0.1
+
+    def test_combine_handles_empty_passes(self):
+        one = pd.DataFrame({"jname": ["A"], "source_id": [1], "offset_arcsec": [0.5]})
+        combine = eliminating_module.combine_passes
+        assert combine(one, pd.DataFrame())["all_source_only"].tolist() == [False]
+        assert combine(pd.DataFrame(), one)["all_source_only"].tolist() == [True]
+        assert len(combine(pd.DataFrame(), pd.DataFrame())) == 0
+
+    def test_extras_fill_gaps_without_replacing(self, monkeypatch):
+        def fake(query):
+            if "all_source_flags" in query:
+                return pd.DataFrame({"source_id": [1, 2], "in_gaia_source": [True, False],
+                                     "non_single_star": [0, 1], "has_epoch_astrometry": [True, True],
+                                     "has_epoch_photometry": [True, True], "has_epoch_rv": [False, False]})
+            return pd.DataFrame({"source_id": [1, 2], "phot_g_mean_mag": [99.0, 19.0],
+                                 "phot_bp_mean_mag": [1.0, 2.0], "phot_rp_mean_mag": [1.0, 2.0],
+                                 "bp_rp": [0.0, 0.0]})
+        monkeypatch.setattr(eliminating_module, "_run_adql", fake)
+        df = pd.DataFrame({"source_id": [1, 2], "phot_g_mean_mag": [15.0, np.nan]})
+        out = eliminating_module.add_gaia_extras(df, gaia_release="dr4")
+        assert out["phot_g_mean_mag"].tolist() == [15.0, 19.0]
+        assert out["non_single_star"].tolist() == [0, 1]
+        assert list(eliminating_module.add_gaia_extras(df, gaia_release="dr3").columns) == list(df.columns)
+
+    def test_warns_on_wrong_reference_epoch(self):
+        release = eliminating_module.get_gaia_release("dr4")
+        with pytest.warns(UserWarning, match="ref_epoch"):
+            eliminating_module._check_ref_epoch(pd.DataFrame({"ref_epoch": [2016.0]}), release)
+
+    def test_pipeline_runs_both_passes_with_separate_checkpoints(self, tmp_path, monkeypatch):
+        def fake(jname, *args, gaia_release=None, **kwargs):
+            ids = [1, 2] if "all_source" in gaia_release.table else [1]
+            return pd.DataFrame({"source_id": ids, "parallax": 1.0, "parallax_error": 0.1, "pmra": 0.0,
+                                 "pmra_error": 0.1, "pmdec": 0.0, "pmdec_error": 0.1,
+                                 "offset_arcsec": [0.1 * i for i in ids]})
+        monkeypatch.setattr(eliminating_module, "psr_to_gaia", fake)
+        monkeypatch.setattr(eliminating_module, "add_gaia_extras", lambda df, **kwargs: df)
+        checkpoint = tmp_path / "check.csv"
+        out = eliminating_module.matching_pipeline(
+            "Binary_Pulsar_Distances/text_files_test/small_atnf_known_binary.csv", str(tmp_path / "out.csv"), gaia_release="dr4",
+            checkpoint_file=str(checkpoint), include_dm_distance=False, include_orbital_pm=False,
+            force_known_companions=False)
+        assert out.set_index("source_id")["all_source_only"].to_dict() == {1: False, 2: True}
+        assert set(out["gaia_release"]) == {"dr4"}
+        assert (tmp_path / "check.csv.all_source.csv").exists()
+
+    def test_login_refuses_readable_credentials(self, tmp_path):
+        path = tmp_path / "credentials"
+        path.write_text("user\npassword\n")
+        path.chmod(0o644)
+        with pytest.raises(PermissionError):
+            eliminating_module.gaia_login(str(path))
+
+
+class TestPropagation:
+
+    def test_ra_motion_includes_cos_dec(self, monkeypatch):
+        seen = []
+        def fake(coord, radius_arcsec, table_name=None):
+            seen.append(coord)
+            return pd.DataFrame()
+        monkeypatch.setattr(eliminating_module, "_run_cone_search", fake)
+        epoch = Time(2007.5, format="jyear").mjd
+        eliminating_module.psr_to_gaia("X", 100.0, 60.0, 100.0, 0.0, epoch, gaia_release="dr4")
+        # 10 yr at 100 mas/yr is 1" on the sky, which is 2" in RA at dec 60.
+        assert (seen[0].ra.deg - 100.0) * 3600 == pytest.approx(2.0, rel=1e-6)
+
+
 class TestPsrToGaiaRetry:
 
     def test_retries_on_transient_error_then_succeeds(self, monkeypatch):
@@ -752,7 +897,7 @@ class TestPsrToGaiaRetry:
             job.get_results.return_value = Table({"source_id": [123]})
             return job
 
-        monkeypatch.setattr(eliminating_module.Gaia, "cone_search_async", flaky_cone_search_async)
+        monkeypatch.setattr(eliminating_module.Gaia, "cone_search", flaky_cone_search_async)
         monkeypatch.setattr(eliminating_module.time, "sleep", lambda seconds: None)
 
         result = psr_to_gaia("J0000+0000", 0.0, 0.0, 0.0, 0.0, 55000.0, max_retries=5)
@@ -764,7 +909,7 @@ class TestPsrToGaiaRetry:
         def always_fails(coordinate, radius, **kwargs):
             raise requests.exceptions.HTTPError("Error 500: null")
 
-        monkeypatch.setattr(eliminating_module.Gaia, "cone_search_async", always_fails)
+        monkeypatch.setattr(eliminating_module.Gaia, "cone_search", always_fails)
         monkeypatch.setattr(eliminating_module.time, "sleep", lambda seconds: None)
 
         with pytest.raises(requests.exceptions.HTTPError):
@@ -803,6 +948,17 @@ class TestPsrToGaiaRetry:
                 backoff_base_seconds=0.01,
                 query_timeout_seconds=0.1,
             )
+
+
+class TestHungQueries:
+
+    def test_hung_queries_do_not_block_later_ones(self):
+        import threading
+        release = threading.Event()
+        for _ in range(8):
+            eliminating_module._submit_query(release.wait)
+        assert eliminating_module._submit_query(lambda: 42).result(timeout=2) == 42
+        release.set()
 
 
 class TestGaiaReleases:
