@@ -1,3 +1,4 @@
+import http.client
 import os
 import re
 import threading
@@ -340,7 +341,9 @@ def load_known_companions(path=None):
             ``pmdec_masyr``, ``pmdec_err_masyr``, ``posepoch_mjd``, ``dm``,
             ``dm_err``, ``pb_d``, ``a1_lts``, ``ecc``, ``binary_type``,
             ``pm_method`` (``timing``/``VLBI``/``optical``, required with a
-            proper motion), ``ref``, ``gaia_dr3_source_id`` (the expected
+            proper motion), ``companion_sep_arcsec`` (known distance of the
+            real companion from the catalogue position, when that's too far
+            for the normal search), ``ref``, ``gaia_dr3_source_id`` (the expected
             companion, for checking recovery) and ``notes``. Defaults to the
             bundled ``known_optical_companions.csv``.
 
@@ -378,8 +381,8 @@ def add_known_companions(df, known=None, known_path=None):
     Returns:
         pandas.DataFrame: ``df`` plus any appended pulsars, with added
             ``forced_query``, ``in_input_catalogue``,
-            ``known_companion_ref`` and ``expected_gaia_dr3_source_id``
-            columns.
+            ``known_companion_ref``, ``expected_gaia_dr3_source_id`` and
+            ``companion_sep_arcsec`` columns.
 
     Raises:
         ValueError: If a name matches more than one catalogue row, or a
@@ -394,6 +397,7 @@ def add_known_companions(df, known=None, known_path=None):
         if column not in df.columns:
             df[column] = pd.Series(pd.NA, index=df.index, dtype=object)
         df[column] = df[column].astype(object)
+    df["companion_sep_arcsec"] = np.nan
 
     new_rows = []
     for entry in known.itertuples(index=False):
@@ -420,6 +424,8 @@ def add_known_companions(df, known=None, known_path=None):
                 )
             values["pm_method"] = method
             values["pmra_ref"] = values["pmdec_ref"] = entry.get("ref")
+        if pd.notna(entry.get("companion_sep_arcsec")):
+            values["companion_sep_arcsec"] = float(entry["companion_sep_arcsec"])
         values["known_companion_ref"] = entry.get("ref")
         values["expected_gaia_dr3_source_id"] = entry.get("gaia_dr3_source_id")
 
@@ -453,7 +459,7 @@ def add_known_companions(df, known=None, known_path=None):
     return df
 
 
-def gaia_login(credentials_file="~/.gaia_credentials"):
+def gaia_login(credentials_file="~/.gaia_credentials", max_retries=5, backoff_base_seconds=5.0):
     """Logs in to the Gaia archive, for its higher queue limits.
 
     The archive's queue for anonymous users fills up when it's busy (HTTP
@@ -464,6 +470,9 @@ def gaia_login(credentials_file="~/.gaia_credentials"):
         credentials_file (str, optional): File with the user name on the
             first line and the password on the second. Keep it outside the
             repository and private (``chmod 600``).
+        max_retries (int, optional): Attempts if the connection drops.
+        backoff_base_seconds (float, optional): Wait before the first retry
+            (doubles each time).
 
     Raises:
         FileNotFoundError: If the file doesn't exist.
@@ -472,12 +481,39 @@ def gaia_login(credentials_file="~/.gaia_credentials"):
     path = os.path.expanduser(credentials_file)
     if os.stat(path).st_mode & 0o077:
         raise PermissionError(f"{path} is readable by other users; run: chmod 600 {path}")
-    Gaia.login(credentials_file=path)
+    for attempt in range(max_retries):
+        try:
+            Gaia.login(credentials_file=path)
+            return
+        except _TRANSIENT_ERRORS:
+            # A dropped connection; wrong credentials aren't retried here.
+            if attempt == max_retries - 1:
+                raise
+            time.sleep(backoff_base_seconds * 2**attempt)
 
 
 def _lower_source_id(table):
     # The archive's capitalization of this one column has varied.
     return table.rename(columns={c: "source_id" for c in table.columns if c.lower() == "source_id"})
+
+
+# A dropped connection reaches us as a plain http.client/socket error, not a
+# requests one, because astroquery doesn't use requests for queries.
+_TRANSIENT_ERRORS = (
+    requests.exceptions.RequestException, FutureTimeoutError, http.client.HTTPException, ConnectionError, TimeoutError,
+)
+
+
+def _lists_to_text(table):
+    """Turns array-valued cells (DR4's all-source table has some) into text.
+
+    Arrays can't be compared for duplicates or saved to CSV cleanly.
+    """
+    for column in table.columns[table.dtypes == object]:
+        table[column] = [
+            " ".join(map(str, v)) if isinstance(v, (list, tuple, np.ndarray)) else v for v in table[column]
+        ]
+    return table
 
 
 def _run_cone_search(coord, radius_arcsec, table_name=None):
@@ -486,11 +522,18 @@ def _run_cone_search(coord, radius_arcsec, table_name=None):
     job = Gaia.cone_search(
         coordinate=coord, radius=u.Quantity(radius_arcsec, u.arcsec), table_name=table_name
     )
-    return _lower_source_id(job.get_results().to_pandas())
+    return _lower_source_id(_lists_to_text(job.get_results().to_pandas()))
 
 
-def _run_adql(query):
-    return _lower_source_id(Gaia.launch_job(query).get_results().to_pandas())
+def _run_adql(query, max_retries=5, backoff_base_seconds=5.0, query_timeout_seconds=120.0):
+    for attempt in range(max_retries):
+        try:
+            job = _submit_query(lambda: Gaia.launch_job(query).get_results().to_pandas())
+            return _lower_source_id(job.result(timeout=query_timeout_seconds))
+        except _TRANSIENT_ERRORS:
+            if attempt == max_retries - 1:
+                raise
+            time.sleep(backoff_base_seconds * 2**attempt)
 
 
 def _check_ref_epoch(gaia_matches, release):
@@ -609,7 +652,7 @@ def psr_to_gaia(
             future = _submit_query(_run_cone_search, coord, radius_arcsec, release.table)
             gaia_matches = _check_ref_epoch(future.result(timeout=query_timeout_seconds), release)
             return _add_offsets(gaia_matches, coord)
-        except (requests.exceptions.RequestException, FutureTimeoutError) as exc:
+        except _TRANSIENT_ERRORS as exc:
             if _is_rate_limited(exc):
                 rate_limit_waits += 1
                 if rate_limit_waits > max_rate_limit_waits:
@@ -694,6 +737,7 @@ def get_matches(
     no_pm_assumed_masyr=30.0,
     expand_radii_arcsec=(3.0, 10.0, 30.0),
     expand_column="forced_query",
+    known_sep_margin_arcsec=1.0,
 ):
     """Cross-matches each pulsar in ``df`` against a Gaia release.
 
@@ -752,6 +796,10 @@ def get_matches(
         expand_column (str, optional): Boolean column of ``df`` choosing
             which pulsars get the expanding search. Pulsars are skipped if
             ``df`` has no such column.
+        known_sep_margin_arcsec (float, optional): A pulsar with a
+            ``companion_sep_arcsec`` is searched once, out to that plus this
+            margin, instead of expanding. Its matches within the margin of
+            that separation get ``at_known_separation=True``.
 
     Returns:
         pandas.DataFrame: One row per (pulsar, Gaia candidate) pair, with all
@@ -805,6 +853,11 @@ def get_matches(
         radii = [radius]
         if bool(pulsar_attrs.get(expand_column, False)) and expand_radii_arcsec:
             radii += [r for r in expand_radii_arcsec if r > radius]
+        known_sep = pulsar_attrs.get("companion_sep_arcsec", np.nan)
+        if pd.notna(known_sep):
+            # Reach the known companion in one search: expanding could stop
+            # early at an unrelated star closer in.
+            radii = [max(radius, known_sep + known_sep_margin_arcsec)]
 
         try:
             for radius in radii:
@@ -825,7 +878,7 @@ def get_matches(
                 )
                 if len(gaia_matches) > 0:
                     break
-        except (requests.exceptions.RequestException, FutureTimeoutError) as exc:
+        except _TRANSIENT_ERRORS as exc:
             print(f"Giving up on {jname} after {max_retries} attempts ({exc}); skipping")
             processed.add(jname)
             if checkpoint_file is not None:
@@ -841,6 +894,10 @@ def get_matches(
             gaia_matches["gaia_release"] = release.name
             gaia_matches["position_only"] = position_only
             gaia_matches["search_radius_arcsec"] = radius
+            if pd.notna(known_sep):
+                gaia_matches["at_known_separation"] = (
+                    (gaia_matches["offset_arcsec"] - known_sep).abs() <= known_sep_margin_arcsec
+                )
             if "offset_arcsec" not in gaia_matches.columns:
                 gaia_matches["offset_arcsec"] = np.nan
             gaia_matches["nearest_offset_arcsec"] = gaia_matches["offset_arcsec"].min()

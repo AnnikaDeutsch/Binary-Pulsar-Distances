@@ -519,6 +519,22 @@ class TestPositionOnlyAndExpandingSearch:
         assert not result["position_only"].any()
 
 
+    def test_known_separation_reaches_past_closer_stars(self, monkeypatch):
+        radii = []
+
+        def fake(jname, *args, radius_arcsec=1.0, **kwargs):
+            radii.append(radius_arcsec)
+            return pd.DataFrame({"source_id": [1, 2], "offset_arcsec": [5.1, 15.9]})
+
+        monkeypatch.setattr(eliminating_module, "psr_to_gaia", fake)
+        df = pd.DataFrame({"jname": ["J0210+5845"], "raj_deg": [32.7], "decj_deg": [58.8], "pmra_masyr": [-1.1],
+                           "pmdec_masyr": [-0.5], "posepoch_mjd": [58910.0], "forced_query": [True],
+                           "companion_sep_arcsec": [15.8]})
+        result = get_matches(df)
+        assert radii == [pytest.approx(16.8)]
+        assert result["at_known_separation"].tolist() == [False, True]
+
+
 class TestAddBinaryParams:
 
     def test_median_companion_mass_matches_atnf(self):
@@ -812,6 +828,13 @@ class TestTwoPasses:
         assert out.loc[1, "ra"] == 10.0 and out.loc[1, "quality_flag"] == 7
         assert out.loc[1, "nearest_offset_arcsec"] == 0.1
 
+    def test_array_cells_become_text(self):
+        df = pd.DataFrame({"a": [1, 1]})
+        df["ids"] = [np.ma.array([5, 6]), np.ma.array([5, 6])]
+        out = eliminating_module._lists_to_text(df)
+        assert out["ids"].tolist() == ["5 6", "5 6"]
+        assert len(out.drop_duplicates()) == 1
+
     def test_combine_handles_empty_passes(self):
         one = pd.DataFrame({"jname": ["A"], "source_id": [1], "offset_arcsec": [0.5]})
         combine = eliminating_module.combine_passes
@@ -856,6 +879,23 @@ class TestTwoPasses:
         assert out.set_index("source_id")["all_source_only"].to_dict() == {1: False, 2: True}
         assert set(out["gaia_release"]) == {"dr4"}
         assert (tmp_path / "check.csv.all_source.csv").exists()
+
+    def test_login_retries_dropped_connection(self, tmp_path, monkeypatch):
+        import http.client
+        path = tmp_path / "credentials"
+        path.write_text("user\npassword\n")
+        path.chmod(0o600)
+        calls = []
+
+        def flaky(credentials_file):
+            calls.append(credentials_file)
+            if len(calls) == 1:
+                raise http.client.RemoteDisconnected("closed")
+
+        monkeypatch.setattr(eliminating_module.Gaia, "login", flaky)
+        monkeypatch.setattr(eliminating_module.time, "sleep", lambda seconds: None)
+        eliminating_module.gaia_login(str(path))
+        assert len(calls) == 2
 
     def test_login_refuses_readable_credentials(self, tmp_path):
         path = tmp_path / "credentials"
@@ -951,6 +991,21 @@ class TestPsrToGaiaRetry:
 
 
 class TestHungQueries:
+
+    def test_dropped_connection_is_retried(self, monkeypatch):
+        import http.client
+        calls = []
+
+        def flaky(coord, radius_arcsec, table_name=None):
+            calls.append(1)
+            if len(calls) == 1:
+                raise http.client.RemoteDisconnected("closed")
+            return pd.DataFrame()
+
+        monkeypatch.setattr(eliminating_module, "_run_cone_search", flaky)
+        monkeypatch.setattr(eliminating_module.time, "sleep", lambda seconds: None)
+        eliminating_module.psr_to_gaia("X", 10.0, 10.0, 0.0, 0.0, 57000.0)
+        assert len(calls) == 2
 
     def test_hung_queries_do_not_block_later_ones(self):
         import threading
