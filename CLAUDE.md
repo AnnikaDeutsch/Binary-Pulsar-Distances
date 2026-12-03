@@ -21,7 +21,7 @@
 ## Plot style: use it for every plot
 
 Every plot in this repo follows the style of the J0337+1715 proper-motion
-figure (`j0337_pm_comparison.ipynb`), saved as `psrmatch.mplstyle`. Load it
+figure (`VLBA_J0337/j0337_pm_comparison.ipynb`), saved as `psrmatch.mplstyle`. Load it
 with `plt.style.use("psrmatch.mplstyle")`. It sets serif type, a full box with
 inward ticks on all four sides, minor ticks, and 300 dpi. Also:
 - Titles are large, centered and short. Name what is actually
@@ -36,13 +36,9 @@ inward ticks on all four sides, minor ticks, and 300 dpi. Also:
   large enough to read easily, with an outline. Put key numbers such as
   P_orb there too.
 
-## REPORT THIS TO ANNIKA AT THE START OF THE NEXT SESSION
+## DR3 vs. DR4 comparison
 
-Annika asked for this on 2026-12-02. Tell her the notes in this section at
-the start of the next session, unprompted. Then remove this heading's
-"report" instruction, but keep the notes (rename to "DR3 vs. DR4 comparison").
-
-### DR3 vs. DR4 comparison (2026-12-02)
+### Results (2026-12-02)
 
 DR4 is out and the cross-match has been run on it. DR3 was rerun with the same
 344 pulsars and the same code; no search failed in either. All 77 DR3 matches
@@ -118,9 +114,11 @@ RP 640-1050 nm); check ESA's docs before using them in a paper.
 6. The DR4 release-day checklist below is done (`gaiadr4.gaia_source`,
    `ref_epoch` 2017.5 confirmed; both tables searched; archive login through
    `~/.gaia_credentials`, which Claude must not open).
-7. **Commit reminder:** Annika committed the light curve files on 2026-12-02.
-   These CLAUDE.md notes were added after that and may still be uncommitted.
-   The branch `dr4-crossmatch` is not merged into `main` yet.
+7. DR4 results problems found 2026-12-03: `low_parallax_significance` is
+   False for the 15 rows with no parallax; a J0045-7319 candidate (RUWE 44.5)
+   gets 18 pc; negative parallaxes give negative distances;
+   `significant_excess_noise` is blank for every DR4 row.
+8. **Commit reminder:** the branch `dr4-crossmatch` is not merged into `main` yet.
 
 ## Open to-do for Annika (check at the start of each session)
 
@@ -174,9 +172,12 @@ RP 640-1050 nm); check ESA's docs before using them in a paper.
     even though the fit had Gaia DR2 priors. Against DR3: RA ~2.5σ, Dec
     ~1.2σ, so it'll pass `pm_match`. `full_crossmatch_results.csv` has
     **not** been recomputed with it (it still holds Archibald).
-  - Figure: `j0337_pm_comparison.ipynb` -> `j0337_pm_comparison.png`
-    (PMs 3a/3b/Gaia DR2/DR3; `PLOT_IDS` toggles Archibald/Voisin 2020).
-    Gaia DR2's PM correlation is still a TODO (drawn as 0).
+  - Figure: `VLBA_J0337/j0337_pm_comparison.ipynb` -> `.png` beside it
+    (PMs 3a/3b/Gaia DR2/DR3/DR4; `PLOT_IDS` toggles Archibald/Voisin 2020).
+    DR4 and all three Gaia PM correlations
+    were added 2026-12-03 from the live archive (DR2 0.648, DR3 0.563, DR4
+    0.536). DR4: 5.838(57), -4.070(42); vs. PlanetGR 1.5σ/2.6σ, vs. PL3GR
+    3.4σ/5.0σ (RA/Dec, ignoring correlations).
 - **Back up and rewrite `full_crossmatch_results.csv` with the orbital-motion
   term on** (requested 2026-11-13, deferred to the next session). Copy it to
   a backup first (e.g. `full_crossmatch_results.pre_orbital_pm.csv`), then:
