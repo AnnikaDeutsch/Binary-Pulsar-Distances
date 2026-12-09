@@ -146,3 +146,6 @@ temp_*/
 # Papers and proposals not ours to redistribute
 DR2-jennings.pdf
 VLBA_J0337/VLBA-13B-277.pdf
+
+# Private maintainer notes for Claude Code (see CLAUDE.md)
+CLAUDE.local.md
