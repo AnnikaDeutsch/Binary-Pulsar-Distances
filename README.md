@@ -15,6 +15,11 @@ motions, or whole entries for pulsars ATNF doesn't have yet) are always queried,
 search radius that expands until something is found; each match records its offset from the pulsar. These sources are potentially binary companions to some of the original input
 pulsars.
 
+![The PSRmatch pipeline: ATNF catalogue preparation, literature corrections, pre-query cuts, the Gaia cross-match, candidate quality flags, and distances](docs/diagrams/pipeline_diagram_slide.png)
+
+A version with the function behind each step is in
+[`docs/diagrams/pipeline_diagram_detailed.pdf`](docs/diagrams/pipeline_diagram_detailed.pdf).
+
 The end goal is to use confirmed companions to improve distance estimates for the pulsars, since Gaia parallaxes
 are often better constrained than pulsar-timing or dispersion-measure-based distances. **Project status:**
 the full pipeline is implemented: position-based cross-matching against Gaia DR3, confirming candidates by
