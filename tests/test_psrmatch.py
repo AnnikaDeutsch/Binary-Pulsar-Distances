@@ -10,8 +10,8 @@ import requests
 from astropy.table import Table
 from astropy.time import Time
 
-import Binary_Pulsar_Distances.eliminating as eliminating_module
-from Binary_Pulsar_Distances.atnf import (
+import psrmatch.eliminating as eliminating_module
+from psrmatch.atnf import (
     consistent_astrometry,
     parse_psrcat_db,
     SNAPSHOT_COLUMNS,
@@ -21,7 +21,7 @@ from Binary_Pulsar_Distances.atnf import (
     read_atnf_long_with_errors,
     read_atnf_snapshot,
 )
-from Binary_Pulsar_Distances.eliminating import (
+from psrmatch.eliminating import (
     add_binarity_flags,
     add_binary_params,
     add_known_companions,
@@ -45,7 +45,7 @@ from Binary_Pulsar_Distances.eliminating import (
     release_output_paths,
 )
 
-FIXTURES = Path(__file__).resolve().parent / "Binary_Pulsar_Distances" / "text_files_test"
+FIXTURES = Path(__file__).resolve().parent / "data"
 
 
 class TestReadAtnfLongWithErrors:
@@ -873,7 +873,7 @@ class TestTwoPasses:
         monkeypatch.setattr(eliminating_module, "add_gaia_extras", lambda df, **kwargs: df)
         checkpoint = tmp_path / "check.csv"
         out = eliminating_module.matching_pipeline(
-            "Binary_Pulsar_Distances/text_files_test/small_atnf_known_binary.csv", str(tmp_path / "out.csv"), gaia_release="dr4",
+            str(FIXTURES / "small_atnf_known_binary.csv"), str(tmp_path / "out.csv"), gaia_release="dr4",
             checkpoint_file=str(checkpoint), include_dm_distance=False, include_orbital_pm=False,
             force_known_companions=False)
         assert out.set_index("source_id")["all_source_only"].to_dict() == {1: False, 2: True}

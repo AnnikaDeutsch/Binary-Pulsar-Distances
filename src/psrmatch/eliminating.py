@@ -252,7 +252,7 @@ def apply_pm_overrides(df, overrides_path=None):
     """
     if overrides_path is None:
         package_dir = os.path.dirname(os.path.abspath(__file__))
-        overrides_path = os.path.join(package_dir, "independent_pm.csv")
+        overrides_path = os.path.join(package_dir, "data", "independent_pm.csv")
     pm_columns = ["pmra_masyr", "pmra_err_masyr", "pmdec_masyr", "pmdec_err_masyr"]
     overrides = pd.read_csv(overrides_path).dropna(subset=pm_columns + ["ref"]).set_index("jname")
 
@@ -280,7 +280,7 @@ def apply_pm_overrides(df, overrides_path=None):
 def _load_globular_cluster_names(gc_names_path=None):
     if gc_names_path is None:
         package_dir = os.path.dirname(os.path.abspath(__file__))
-        gc_names_path = os.path.join(package_dir, "gc_pulsar_names.csv")
+        gc_names_path = os.path.join(package_dir, "data", "gc_pulsar_names.csv")
     with open(gc_names_path) as f:
         return {line.split()[0] for line in f if line.strip()}
 
@@ -296,7 +296,7 @@ def filter_in_globular(df, gc_names=None, use_assoc=True):
 
     A pulsar is removed if its JName is in ``gc_names`` *or* (when the table
     has ATNF's ``assoc`` column, as snapshots from
-    :func:`~Binary_Pulsar_Distances.atnf.fetch_atnf_catalogue` do) its
+    :func:`~psrmatch.atnf.fetch_atnf_catalogue` do) its
     association field says ``GC``. The static name list alone is
     incomplete: against ATNF v2.9.0 it missed 19 cluster pulsars (47 Tuc
     E/J/U/X, several in Terzan 5, M15 C, NGC 6752 A, ...), all of which
@@ -352,7 +352,7 @@ def load_known_companions(path=None):
     """
     if path is None:
         package_dir = os.path.dirname(os.path.abspath(__file__))
-        path = os.path.join(package_dir, "known_optical_companions.csv")
+        path = os.path.join(package_dir, "data", "known_optical_companions.csv")
     known = pd.read_csv(path, dtype={"gaia_dr3_source_id": "string", "raj": "string", "decj": "string"})
     known["name"] = known["name"].str.strip()
     return known.drop_duplicates(subset="name").reset_index(drop=True)
@@ -372,7 +372,7 @@ def add_known_companions(df, known=None, known_path=None):
 
     Args:
         df (pandas.DataFrame): Pulsar table (e.g. from
-            :func:`~Binary_Pulsar_Distances.atnf.read_atnf`).
+            :func:`~psrmatch.atnf.read_atnf`).
         known (pandas.DataFrame, optional): Output of
             :func:`load_known_companions`. Loaded from ``known_path`` (or
             the bundled list) if not given.
@@ -1086,7 +1086,7 @@ def add_binary_params(matches_df, pulsar_mass_msun=1.35):
 
     An offline alternative to :func:`fetch_atnf_binary_params` for tables
     that already carry ``pb_d``, ``a1_lts`` and ``ecc`` (ATNF snapshots from
-    :func:`~Binary_Pulsar_Distances.atnf.fetch_atnf_catalogue`, and pulsars
+    :func:`~psrmatch.atnf.fetch_atnf_catalogue`, and pulsars
     added from the known-companions list), so it needs neither ``psrqpy``
     nor a live ATNF query, and uses the same ATNF version as the rest of
     the run. The companion mass is ATNF's median mass (pulsar mass 1.35
@@ -1574,7 +1574,7 @@ def matching_pipeline(
 
     Args:
         input_file (str): Path to an ATNF snapshot saved by
-            :func:`~Binary_Pulsar_Distances.atnf.fetch_atnf_catalogue`
+            :func:`~psrmatch.atnf.fetch_atnf_catalogue`
             (recommended) or an ATNF "long with errors" text export.
         output_file (str): Path to write the final matches CSV to.
         max_pos_err_arcsec (float, optional): See :func:`filter_position_uncertainty`.

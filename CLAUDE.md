@@ -21,8 +21,10 @@
 ## Plot style: use it for every plot
 
 Every plot in this repo follows the style of the J0337+1715 proper-motion
-figure (`VLBA_J0337/j0337_pm_comparison.ipynb`), saved as `psrmatch.mplstyle`. Load it
-with `plt.style.use("psrmatch.mplstyle")`. It sets serif type, a full box with
+figure (`notebooks/j0337_pm_comparison.ipynb`), saved as
+`src/psrmatch/psrmatch.mplstyle`. Load it from anywhere with
+`plt.style.use("psrmatch.psrmatch")` (needs psrmatch installed; matplotlib
+>= 3.7). Notebooks save figures to `../figures/`. It sets serif type, a full box with
 inward ticks on all four sides, minor ticks, and 300 dpi. Also:
 - Titles are large, centered and short. Name what is actually
   plotted: Gaia data on a companion is titled e.g. "J2129-0429's companion",
@@ -35,6 +37,39 @@ inward ticks on all four sides, minor ticks, and 300 dpi. Also:
 - Explain lines and symbols in a legend, not in an axis label. Make the legend
   large enough to read easily, with an outline. Put key numbers such as
   P_orb there too.
+
+## Repository layout (reorganised 2026-12-09)
+
+The package was renamed from `Binary_Pulsar_Distances` to `psrmatch`
+(`import psrmatch`; no compatibility shim) and moved to a src layout.
+Older sections below still use the old paths; they map as follows:
+
+| Old | New |
+|---|---|
+| `Binary_Pulsar_Distances/*.py` | `src/psrmatch/*.py` |
+| `Binary_Pulsar_Distances/{independent_pm,known_optical_companions,gc_pulsar_names}.csv` | `src/psrmatch/data/` |
+| `Binary_Pulsar_Distances/gc_names.py`, `gc_pulsars.csv` | `scripts/` |
+| `eliminating_test.py` | `tests/test_psrmatch.py` |
+| `Binary_Pulsar_Distances/text_files_test/` | the 4 fixtures in use: `tests/data/`; the rest: `legacy/text_files_test/` |
+| `*.ipynb` (root and `VLBA_J0337/`) | `notebooks/` |
+| `*.png` | `figures/` |
+| `atnf_snapshot_*.csv`, `atnf_web_export.txt` | `data/atnf/` |
+| `jennings_dr2_in_dr3.csv`, `cosmos-datatable-export.csv` | `data/reference/` |
+| `gaia_epoch_photometry/` | `data/gaia_epoch_photometry/` |
+| `full_crossmatch_*` (gitignored run outputs) | `data/results/` |
+| `PSRmatch_diagrams/` | `docs/diagrams/` |
+| `setup.py`, `requirements.txt` | `pyproject.toml` (extras: `dm`, `atnf`, `notebooks`, `dev`) |
+| `temp.csv`, `tempdr3.csv` | `legacy/` |
+
+- Tests: run `pytest` from the repo root. `pyproject.toml` puts `src/` on the
+  path, so the fragile `pygedm` env needs no install:
+  `/opt/anaconda3/envs/pygedm/bin/python -m pytest`.
+- The main Anaconda env (`/opt/anaconda3`, which runs the notebooks) has
+  psrmatch installed editable with `pip install -e . --no-deps`.
+- Pipeline outputs go in `data/results/`: pass
+  `release_output_paths(release, prefix="data/results/full_crossmatch")`.
+- `DR2-jennings.pdf` and `VLBA_J0337/VLBA-13B-277.pdf` are local only
+  (gitignored, not ours to redistribute).
 
 ## DR3 vs. DR4 comparison
 
@@ -295,8 +330,8 @@ proper-motion change**.
   callers can already pass their own `radius_arcsec`.
 - `pygedm` **is verified working**, in a dedicated conda env named `pygedm`
   (`/opt/anaconda3/envs/pygedm`, currently Python 3.10). Run anything needing
-  `pygedm` with `/opt/anaconda3/envs/pygedm/bin/python -m pytest
-  eliminating_test.py` (that env also has the rest of `requirements.txt`).
+  `pygedm` with `/opt/anaconda3/envs/pygedm/bin/python -m pytest`
+  (that env also has the package's other dependencies).
   **This took real effort to get working and is fragile — read this before
   touching that env again:**
   - The root problem is that **this machine's Xcode Command Line Tools

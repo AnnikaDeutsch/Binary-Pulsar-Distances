@@ -49,7 +49,7 @@ def read_atnf_long_with_errors(path):
     proper motion came from (``'*'`` if ATNF gives none). They matter
     because some ATNF proper motions are optical measurements of the
     companion, not of the pulsar -- see
-    :func:`Binary_Pulsar_Distances.eliminating.confirm_proper_motion`.
+    :func:`psrmatch.eliminating.confirm_proper_motion`.
 
     RAJ_ERR is given by ATNF in seconds of time (since RAJ's sexagesimal
     unit is hours:minutes:seconds of time); it's converted here to arcsec

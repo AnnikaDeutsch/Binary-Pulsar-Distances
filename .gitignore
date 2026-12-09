@@ -130,3 +130,19 @@ dmypy.json
 
 # matching_pipeline() run outputs (results CSVs, checkpoints, logs)
 full_crossmatch_*
+
+# macOS Finder metadata
+.DS_Store
+
+# Microsoft Office lock files (e.g. ~$slides.pptx)
+~$*
+
+# Editor settings
+.vscode/
+
+# Temporary query folders (e.g. temp_20261202_200206.374406)
+temp_*/
+
+# Papers and proposals not ours to redistribute
+DR2-jennings.pdf
+VLBA_J0337/VLBA-13B-277.pdf
