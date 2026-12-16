@@ -149,3 +149,7 @@ VLBA_J0337/VLBA-13B-277.pdf
 
 # Private maintainer notes for Claude Code (see CLAUDE.md)
 CLAUDE.local.md
+
+# Unpublished work shared by collaborators: never push
+private/
+data/results/*.xlsx

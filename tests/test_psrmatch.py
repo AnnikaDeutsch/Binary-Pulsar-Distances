@@ -273,6 +273,24 @@ class TestFilterPositionUncertainty:
         filtered = filter_position_uncertainty(df, max_arcsec=1.0)
         assert len(filtered) == 0
 
+    def test_keep_unknown_keeps_only_unmeasured_not_poor(self):
+        """
+        Found by comparing with another group's cross-match: ATNF gives no
+        position error for PSR J0212+5321, whose position is good. With
+        keep_unknown it passes, but a measured error of 1 arcsec or more on
+        either axis still fails.
+        """
+        df = pd.DataFrame(
+            {
+                "jname": ["both_missing", "one_missing", "missing_and_poor", "poor", "good"],
+                "raj_err_arcsec": [np.nan, 0.002, np.nan, 0.1, 0.1],
+                "decj_err_arcsec": [np.nan, np.nan, 1.0, 5.0, 0.1],
+            }
+        )
+        kept = filter_position_uncertainty(df, max_arcsec=1.0, keep_unknown=True)
+        assert list(kept["jname"]) == ["both_missing", "one_missing", "good"]
+        assert list(filter_position_uncertainty(df)["jname"]) == ["good"]
+
 
 class TestFilterBinary:
 
@@ -1301,3 +1319,32 @@ class TestMatchingPipeline:
                 expected_columns.append("dm_distance_pc")
             for column in expected_columns:
                 assert column in matches.columns
+
+
+class TestOffsetFrame:
+
+    def test_offset_ignores_shifted_cone_centre(self, monkeypatch):
+        """
+        astroquery's cone search converts the position to FK5 but queries it
+        as ICRS, so its ``dist`` is off by ~0.03 arcsec. The offset must come
+        from the positions themselves, and sources beyond the radius that
+        only the padded search reaches must be dropped.
+        """
+        seen = {}
+
+        def fake_search(coord, radius_arcsec, table_name=None):
+            seen["radius"] = radius_arcsec
+            return pd.DataFrame(
+                {
+                    "source_id": [1, 2, 3],
+                    "ra": [150.0, 150.0, 150.0],
+                    "dec": [0.99 / 3600, 1.05 / 3600, 0.0],
+                    "dist": [0.96 / 3600, 1.02 / 3600, 0.03 / 3600],
+                }
+            )
+
+        monkeypatch.setattr(eliminating_module, "_run_cone_search", fake_search)
+        out = psr_to_gaia("J1000+0000", 150.0, 0.0, 0.0, 0.0, 57000.0, radius_arcsec=1.0)
+        assert seen["radius"] > 1.0
+        assert list(out["source_id"]) == [3, 1]
+        assert out["offset_arcsec"].tolist() == pytest.approx([0.0, 0.99], abs=1e-6)

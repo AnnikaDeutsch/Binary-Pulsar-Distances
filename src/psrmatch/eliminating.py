@@ -160,28 +160,32 @@ def _is_rate_limited(exc):
     return isinstance(exc, requests.exceptions.HTTPError) and bool(_RATE_LIMIT_PATTERN.search(str(exc)))
 
 
-def filter_position_uncertainty(df, max_arcsec=1.0):
+def filter_position_uncertainty(df, max_arcsec=1.0, keep_unknown=False):
     """Keep only pulsars with a confidently known position.
 
-    Removes pulsars whose RA or Dec uncertainty is unmeasured (NaN) or
-    exceeds ``max_arcsec``, since these can't be confidently matched against
-    Gaia astrometry.
+    Removes pulsars whose RA or Dec uncertainty is ``max_arcsec`` or more,
+    since these can't be confidently matched against Gaia astrometry. One
+    that is unmeasured (NaN) is removed too, unless ``keep_unknown``: the
+    catalogue sometimes gives a good position without an error (e.g. PSR
+    J0212+5321), so a missing error doesn't mean a poor position.
 
     Args:
         df (pandas.DataFrame): Pulsar table from :func:`read_atnf_long_with_errors`,
             with ``raj_err_arcsec`` and ``decj_err_arcsec`` columns.
         max_arcsec (float, optional): Maximum acceptable position uncertainty,
             in arcsec, on each axis.
+        keep_unknown (bool, optional): Whether an unmeasured uncertainty
+            passes. A measured one must still be below ``max_arcsec``.
 
     Returns:
         pandas.DataFrame: The rows that pass the cut.
     """
-    mask = (
-        df["raj_err_arcsec"].notna()
-        & df["decj_err_arcsec"].notna()
-        & (df["raj_err_arcsec"] < max_arcsec)
-        & (df["decj_err_arcsec"] < max_arcsec)
-    )
+    mask = pd.Series(True, index=df.index)
+    for column in ("raj_err_arcsec", "decj_err_arcsec"):
+        passes = df[column] < max_arcsec
+        if keep_unknown:
+            passes |= df[column].isna()
+        mask &= passes
     return df[mask].reset_index(drop=True)
 
 
@@ -551,14 +555,25 @@ def _check_ref_epoch(gaia_matches, release):
     return gaia_matches
 
 
-def _add_offsets(gaia_matches, coord):
-    """Adds each Gaia source's offset from the search position, in arcsec."""
-    if "dist" in gaia_matches.columns:
-        # The archive's cone search gives the separation in degrees.
-        gaia_matches["offset_arcsec"] = gaia_matches["dist"] * 3600.0
-    elif {"ra", "dec"} <= set(gaia_matches.columns) and len(gaia_matches) > 0:
+# astroquery's cone search converts the position to FK5 but sends it as ICRS,
+# moving the search centre by about 0.02-0.03 arcsec (seen in 0.4.11). Search
+# slightly wider, then cut on our own separation, so it doesn't matter.
+_CONE_PADDING_ARCSEC = 0.1
+
+
+def _add_offsets(gaia_matches, coord, radius_arcsec=None):
+    """Adds each Gaia source's offset from the pulsar, in arcsec.
+
+    Computed from the source's own position rather than taken from the cone
+    search's ``dist``, which is measured from the shifted search centre (see
+    ``_CONE_PADDING_ARCSEC``). Sources beyond ``radius_arcsec`` are dropped.
+    """
+    if {"ra", "dec"} <= set(gaia_matches.columns) and len(gaia_matches) > 0:
         sources = SkyCoord(ra=gaia_matches["ra"].to_numpy() * u.deg, dec=gaia_matches["dec"].to_numpy() * u.deg)
         gaia_matches["offset_arcsec"] = coord.separation(sources).arcsec
+        if radius_arcsec is not None:
+            gaia_matches = gaia_matches[gaia_matches["offset_arcsec"] <= radius_arcsec]
+            gaia_matches = gaia_matches.sort_values("offset_arcsec").reset_index(drop=True)
     else:
         gaia_matches["offset_arcsec"] = np.nan
     return gaia_matches
@@ -649,9 +664,11 @@ def psr_to_gaia(
     rate_limit_waits = 0
     while True:
         try:
-            future = _submit_query(_run_cone_search, coord, radius_arcsec, release.table)
+            future = _submit_query(
+                _run_cone_search, coord, radius_arcsec + _CONE_PADDING_ARCSEC, release.table
+            )
             gaia_matches = _check_ref_epoch(future.result(timeout=query_timeout_seconds), release)
-            return _add_offsets(gaia_matches, coord)
+            return _add_offsets(gaia_matches, coord, radius_arcsec)
         except _TRANSIENT_ERRORS as exc:
             if _is_rate_limited(exc):
                 rate_limit_waits += 1
@@ -1551,6 +1568,7 @@ def matching_pipeline(
     no_pm_assumed_masyr=30.0,
     expand_radii_arcsec=(3.0, 10.0, 30.0),
     include_all_source=True,
+    keep_unknown_position_error=True,
 ):
     """Runs the full ATNF-to-Gaia cross-match pipeline end to end.
 
@@ -1625,6 +1643,11 @@ def matching_pipeline(
             checkpoint, ``<checkpoint_file>.all_source.csv``. To get
             main-table results sooner, run with this off and then again with
             it on: the finished first pass is read from its checkpoint.
+        keep_unknown_position_error (bool, optional): Whether to query
+            pulsars whose catalogue position has no stated error (see
+            :func:`filter_position_uncertainty`). Their matches get
+            ``position_error_unknown=True``. Their positions may be poor, so
+            finding no match doesn't rule out a companion.
 
     Returns:
         pandas.DataFrame: The final matches table (also written to ``output_file``).
@@ -1639,7 +1662,12 @@ def matching_pipeline(
         catalogue = apply_pm_overrides(catalogue, overrides_path=pm_overrides_file)
     if force_known_companions:
         catalogue = add_known_companions(catalogue, known_path=known_companions_file)
-    df = filter_position_uncertainty(catalogue, max_arcsec=max_pos_err_arcsec)
+    catalogue["position_error_unknown"] = (
+        catalogue[["raj_err_arcsec", "decj_err_arcsec"]].isna().any(axis=1)
+    )
+    df = filter_position_uncertainty(
+        catalogue, max_arcsec=max_pos_err_arcsec, keep_unknown=keep_unknown_position_error
+    )
     df = filter_binary(df)
     if require_proper_motion:
         df = filter_has_proper_motion(df)
