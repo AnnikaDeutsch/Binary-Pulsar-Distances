@@ -130,6 +130,16 @@ used, take that version's own DOI from the Zenodo page. Versions before 2.0.0 we
 Pulsar Distances; v1.1.0 ([10.5281/zenodo.6979155](https://doi.org/10.5281/zenodo.6979155)) is by Annika Deutsch and
 Michelle Liu.
 
+Please also cite the data PSRmatch uses. For the ATNF Pulsar Catalogue, its authors
+[ask](https://www.atnf.csiro.au/research/pulsar/psrcat/psrcat_help.html) you to:
+- cite [Manchester, Hobbs, Teoh & Hobbs (2005), AJ, 129, 1993](https://doi.org/10.1086/428488);
+- give the web address, https://www.atnf.csiro.au/research/pulsar/psrcat;
+- cite the original papers for individual measurements where practicable. The `pos_ref`, `pmra_ref` and `pmdec_ref`
+  columns in PSRmatch's output hold ATNF's reference codes for the positions and proper motions.
+
+State the catalogue version too, since its values change between releases (it's in the snapshot's file name and the
+`atnf_version` column).
+
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
 <!-- LICENSE -->
