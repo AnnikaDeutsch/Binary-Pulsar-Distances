@@ -245,6 +245,44 @@ PMELAT -8 8 hllk05
         assert "raj_deg" not in out and out["posepoch_mjd"] == 55486
         assert out["pmra_masyr"] == 121.4429 and out["pmra_err_masyr"] == pytest.approx(5e-4)
 
+    def test_coordinates_from_two_papers_are_not_combined(self):
+        # J1024-0719 in v2.9.0: ELONG and ELAT come from different papers.
+        db = """PSRJ J1024-0719
+RAJ 10:24:38.675394 3 abb+23
+DECJ -07:19:19.43377 8 abb+23
+POSEPOCH 55000 abb+23
+PMRA -35.277 5 abb+23
+PMDEC -48.230 10 abb+23
+ELONG 160.734318047 8 sbf+24
+ELAT -16.04469990 3 rsc+21
+POSEPOCH 55614 rsc+21
+PMELONG -14.391 9 rsc+21
+PMELAT -58.00 3 rsc+21
+@-----
+"""
+        out = consistent_astrometry(parse_psrcat_db(db)["J1024-0719"])
+        assert "raj_deg" not in out  # keeps the RA/Dec position
+        assert out["pos_ref"] == "abb+23" and out["posepoch_mjd"] == 55000
+        assert out["pmra_masyr"] == -35.277 and out["pmra_ref"] == "abb+23"
+
+    @pytest.mark.parametrize("own_epoch, expected", [("", 57388.5), ("POSEPOCH 57000 gvb+23\n", None)])
+    def test_gaia_position_without_epoch_gets_gaia_epoch(self, own_epoch, expected):
+        # J1036-4353 in v2.9.0: a Gaia DR3 position, with only a timing PEPOCH.
+        db = f"""PSRJ J1036-4353
+RAJ 10:36:30.21513 1 gvb+23
+DECJ -43:53:08.7252 2 gvb+23
+{own_epoch}PMRA -11.6 3 bnc+24
+PMDEC 2.9 3 bnc+24
+PEPOCH 59646.78438 bnc+24
+@-----
+"""
+        out = consistent_astrometry(parse_psrcat_db(db)["J1036-4353"])
+        if expected is None:
+            assert out is None
+        else:
+            assert out["posepoch_mjd"] == expected and out["posepoch_ref"] == "gvb+23"
+            assert out["pmra_masyr"] == -11.6
+
 
 class TestFilterPositionUncertainty:
 

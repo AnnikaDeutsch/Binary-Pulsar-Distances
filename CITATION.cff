@@ -1,10 +1,20 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
+type: software
+title: "PSRmatch: cross-matching pulsars with Gaia to find binary companions"
 authors:
-- family-names: "Deutsch"
-  given-names: "Annika"
-title: "Binary Pulsar Distances"
-version: 1.1.0
-doi: 10.5281/zenodo.6979155
-date-released: 2022-08
-url: "https://github.com/AnnikaDeutsch/Binary-Pulsar-Distances"
+  - family-names: "Deutsch"
+    given-names: "Annika"
+    affiliation: "Department of Astronomy, University of Virginia"
+version: 2.0.0
+date-released: 2026-12-18
+# Zenodo's DOI for all versions; it always resolves to the newest release.
+doi: 10.5281/zenodo.6711990
+repository-code: "https://github.com/AnnikaDeutsch/Binary-Pulsar-Distances"
+license: MIT
+keywords:
+  - astronomy
+  - pulsars
+  - Gaia
+  - cross-matching
+  - astrometry

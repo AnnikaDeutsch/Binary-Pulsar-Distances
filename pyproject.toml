@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "psrmatch"
-version = "1.0.0"
+version = "2.0.0"
 description = "Cross-match pulsar catalogues against optical surveys to find binary pulsar companions"
 readme = "README.md"
 license = { file = "LICENSE.txt" }

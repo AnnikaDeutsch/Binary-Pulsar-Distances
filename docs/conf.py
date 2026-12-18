@@ -23,7 +23,7 @@ author = 'Annika and Michelle'
 root_doc = 'index'
 
 # The full version, including alpha/beta/rc tags
-release = 'alpha'
+release = '2.0.0'
 
 
 # -- General configuration ---------------------------------------------------

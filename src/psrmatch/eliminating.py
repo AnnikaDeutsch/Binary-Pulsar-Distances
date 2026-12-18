@@ -1218,6 +1218,12 @@ OPTICAL_PM_REFERENCES = frozenset({
     "vb21",  # Vasiliev & Baumgardt 2021: Gaia EDR3 globular-cluster mean PMs
     "dbc+24",  # Dodge et al. 2024: TRAPUM redback J1910-5320 (Gaia DR3 PM)
     "vbj+24",  # van der Wateren et al. 2024: J0210+5845's B6 V companion (Gaia DR3 PM)
+    # Added 2026-12-18 after reading each paper. These codes cover only the
+    # pulsars named; papers that mix Gaia and timing PMs are handled per
+    # pulsar in independent_pm.csv instead.
+    "tcb+24",  # Thongmeearkom et al. 2024: J0838-2827, J0955-3947, J2333-5526 (Gaia priors)
+    "cnv+21",  # Clark et al. 2021: J2039-5617 (Gaia DR2 values)
+    "pbhg23",  # Perez et al. 2023: J0212+5321 (Gaia DR3 values)
 })
 
 

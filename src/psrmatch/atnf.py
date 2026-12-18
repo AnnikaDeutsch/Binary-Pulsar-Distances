@@ -253,6 +253,16 @@ def _rotate_ecliptic(lon_deg, lat_deg):
     return np.degrees(ra) % 360.0, np.degrees(dec), c, s
 
 
+# Position references that are Gaia data releases, and the epoch (MJD) of their
+# positions. ATNF doesn't always give a POSEPOCH for them, and the timing
+# PEPOCH it then falls back on can be years off (J1036-4353: 6 yr, 74 mas).
+GAIA_POSITION_EPOCHS = {
+    "gaia18": 57205.875,  # DR2, J2015.5
+    "gbv+21": 57388.5,  # EDR3, J2016.0
+    "gvb+23": 57388.5,  # DR3, J2016.0
+}
+
+
 def _equatorial_to_ecliptic(raj, decj):
     coord = SkyCoord(raj, decj, unit=(u.hourangle, u.deg))
     ra, dec = coord.ra.rad, coord.dec.rad
@@ -273,6 +283,12 @@ def consistent_astrometry(entry):
     paper's proper motion if it has one (otherwise RA/Dec proper motion if
     there is one).
 
+    If the two coordinates of that later position come from different papers
+    (J1024-0719: ELONG from one, ELAT from another, 190 mas off), the other
+    position is used instead, when both of its coordinates share a paper. A
+    position taken from a Gaia release with no POSEPOCH of its own gets that
+    release's epoch (``GAIA_POSITION_EPOCHS``).
+
     Args:
         entry (list): One pulsar's lines from :func:`parse_psrcat_db`.
 
@@ -285,13 +301,21 @@ def consistent_astrometry(entry):
     has_eq, has_ecl = {"RAJ", "DECJ"} <= set(last), {"ELONG", "ELAT"} <= set(last)
     epochs = [f for f in entry if f[0] == "POSEPOCH"]
     has_ecl_pm = {"PMELONG", "PMELAT"} <= set(last)
-    if not (has_eq or has_ecl) or (not has_ecl and not has_ecl_pm and len(epochs) < 2):
+    gaia_epoch = GAIA_POSITION_EPOCHS.get(last["RAJ"][3]) if has_eq else None
+    if gaia_epoch and any(f[3] == last["RAJ"][3] for f in epochs):
+        gaia_epoch = None
+    if not (has_eq or has_ecl) or (
+        not has_ecl and not has_ecl_pm and len(epochs) < 2 and gaia_epoch is None
+    ):
         return None
     order = [f[0] for f in entry]
     if has_ecl and has_eq:
         def final(names):
             return max(len(order) - 1 - order[::-1].index(n) for n in names)
         use_ecl = final(("ELONG", "ELAT")) > final(("RAJ", "DECJ"))
+        one_paper = {True: last["ELONG"][3] == last["ELAT"][3], False: last["RAJ"][3] == last["DECJ"][3]}
+        if not one_paper[use_ecl] and one_paper[not use_ecl]:
+            use_ecl = not use_ecl
     else:
         use_ecl = has_ecl
 
@@ -311,6 +335,9 @@ def consistent_astrometry(entry):
         chosen = next((f for f in reversed(matching) if f[3] == a[3]), matching[-1])
         out.update(posepoch_mjd=float(chosen[1]), posepoch_ref=chosen[3])
         source = "same_paper"
+    elif gaia_epoch and not use_ecl:
+        out.update(posepoch_mjd=gaia_epoch, posepoch_ref=a[3])
+        source = "gaia_position_epoch"
     else:
         chosen = epochs[-1] if epochs else last.get("PEPOCH")
         out.update(

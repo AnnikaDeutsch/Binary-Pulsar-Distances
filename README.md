@@ -120,6 +120,18 @@ make html
 open _build/html/index.html
 ```
 
+<!-- CITATION -->
+## Citing PSRmatch
+
+If you use PSRmatch in your work, please cite it. [`CITATION.cff`](CITATION.cff) has the details, and GitHub's
+"Cite this repository" button turns it into BibTeX. The DOI
+[10.5281/zenodo.6711990](https://doi.org/10.5281/zenodo.6711990) covers all versions; to cite the exact version you
+used, take that version's own DOI from the Zenodo page. Versions before 2.0.0 were released under the name Binary
+Pulsar Distances; v1.1.0 ([10.5281/zenodo.6979155](https://doi.org/10.5281/zenodo.6979155)) is by Annika Deutsch and
+Michelle Liu.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
 <!-- LICENSE -->
 ## License
 
