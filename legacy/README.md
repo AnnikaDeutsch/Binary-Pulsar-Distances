@@ -19,3 +19,11 @@ worth reviving) but are not run, tested, or maintained.
   `eliminating.py`'s current functions, and references `.vot.gz` fixture
   files that aren't present in the repo. Superseded by the tests in
   `eliminating_test.py`.
+
+## Also moved here (2026-12-09)
+
+- `text_files_test/`: input and output files from the original test suite
+  (`matching_test.py` refers to them by old absolute paths). The four files the
+  current tests use are in `tests/data/`.
+- `temp.csv`, `tempdr3.csv`: raw DR2/DR3 exports the old version of
+  `galactic_projections.ipynb` read. Nothing uses them now.

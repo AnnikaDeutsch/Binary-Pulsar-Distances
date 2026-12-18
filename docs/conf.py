@@ -12,7 +12,7 @@
 #
 import os
 import sys
-sys.path.insert(0, os.path.abspath('..'))
+sys.path.insert(0, os.path.abspath('../src'))
 
 
 # -- Project information -----------------------------------------------------
@@ -23,7 +23,7 @@ author = 'Annika and Michelle'
 root_doc = 'index'
 
 # The full version, including alpha/beta/rc tags
-release = 'alpha'
+release = '2.0.0'
 
 
 # -- General configuration ---------------------------------------------------

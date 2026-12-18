@@ -10,3 +10,6 @@ J2032+4127,,,,,,,"ATNF PM is jkc+18 (Gaia DR2). No timing, VLBI or other PM"
 J2129-0429,,,,,,,"ATNF PM is jkc+18 (Gaia DR2). No timing, VLBI or other PM"
 J2339-0533,,,,,,,"ATNF PM is jkc+18 (Gaia DR2). No timing, VLBI or other PM"
 J1012+5307,2.68,0.03,-25.38,0.06,VLBI,Ding et al. (2020b),ATNF gives no PM reference. VLBI astrometry
+J1036-4353,-11.6,0.3,2.9,0.3,optical,Burgay et al. (2024),"ATNF PM (bnc+24) is Gaia DR3's: Table 3 note says position, PM and parallax are taken from Gaia DR3"
+J1803-6707,-8.43,0.13,-6.30,0.10,optical,Burgay et al. (2024),"ATNF PM (bnc+24): timing fit with Gaia DR3 priors, which the paper says the timing can't improve on"
+J1622-0315,-13.2,0.4,2.3,0.3,optical,Smith et al. (2023),"ATNF PM (saa+23) equals Gaia DR3's (-13.18, 2.30) to rounding; origin inferred from that, not stated in the paper"

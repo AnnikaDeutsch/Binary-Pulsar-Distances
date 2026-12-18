@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "psrmatch"
+version = "2.0.0"
+description = "Cross-match pulsar catalogues against optical surveys to find binary pulsar companions"
+readme = "README.md"
+license = { file = "LICENSE.txt" }
+authors = [{ name = "Annika Deutsch" }]
+requires-python = ">=3.10"
+dependencies = [
+    "astropy",
+    "astroquery",
+    "numpy",
+    "pandas",
+    "requests",
+]
+
+[project.optional-dependencies]
+# DM -> distance (add_dm_distance). Compiles a C extension; see the README.
+dm = ["pygedm"]
+# Live ATNF catalogue (fetch_atnf_catalogue, fetch_atnf_binary_params).
+atnf = ["psrqpy"]
+# Plotting and the notebooks in notebooks/.
+notebooks = ["matplotlib>=3.7", "adjustText", "jupyter"]
+dev = ["pytest", "sphinx", "sphinx-rtd-theme"]
+
+[project.urls]
+Repository = "https://github.com/AnnikaDeutsch/Binary-Pulsar-Distances"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+psrmatch = ["data/*.csv", "*.mplstyle"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Lets the tests import psrmatch without installing it, so a fragile
+# environment (e.g. the pygedm one) never needs a pip install.
+pythonpath = ["src"]
